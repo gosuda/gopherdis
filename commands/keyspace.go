@@ -1,6 +1,7 @@
 package commands
 
 import (
+	"math/rand"
 	"strconv"
 	"strings"
 	"time"
@@ -114,10 +115,10 @@ func randomkeyCommand(ctx *Context, argv [][]byte) []byte {
 		if len(candidates) == 0 {
 			return NullBulkString()
 		}
-		return BulkString([]byte(candidates[0]))
+		return BulkString([]byte(candidates[rand.Intn(len(candidates))]))
 	}
 	k := ctx.DB.RandomKey()
-	if k == "" {
+	if k == "" && !ctx.DB.Exists("") {
 		return NullBulkString()
 	}
 	return BulkString([]byte(k))
