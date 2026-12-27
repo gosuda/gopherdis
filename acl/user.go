@@ -4,7 +4,8 @@ import (
 	"crypto/sha256"
 	"encoding/hex"
 	"errors"
-	"path/filepath"
+	"github.com/gosuda/gopherdis/glob"
+	"sort"
 	"strings"
 	"sync"
 )
@@ -25,20 +26,20 @@ const (
 
 // User represents an ACL user account with fine-grained access rules.
 type User struct {
-	mu                  sync.RWMutex
-	Name                string
-	Enabled             bool
-	NoPass              bool
-	Passwords           map[string]struct{} // SHA256 hex hashes
-	AllCommands         bool
-	AllowedCommands     map[string]struct{}
-	DisallowedCommands  map[string]struct{}
-	AllowedCategories   uint64
+	mu                   sync.RWMutex
+	Name                 string
+	Enabled              bool
+	NoPass               bool
+	Passwords            map[string]struct{} // SHA256 hex hashes
+	AllCommands          bool
+	AllowedCommands      map[string]struct{}
+	DisallowedCommands   map[string]struct{}
+	AllowedCategories    uint64
 	DisallowedCategories uint64
-	AllKeys             bool
-	KeyPatterns         []string
-	AllChannels         bool
-	ChannelPatterns     []string
+	AllKeys              bool
+	KeyPatterns          []string
+	AllChannels          bool
+	ChannelPatterns      []string
 }
 
 // NewUser creates a new user instance. If isDefault is true, grants full permissions.
@@ -216,6 +217,9 @@ func (u *User) CanExecute(cmdName string, cmdFlags uint64) bool {
 
 // CanAccessKey checks if user has permission to access the target key.
 func (u *User) CanAccessKey(key string) bool {
+	if u == nil {
+		return false
+	}
 	u.mu.RLock()
 	defer u.mu.RUnlock()
 
@@ -227,7 +231,7 @@ func (u *User) CanAccessKey(key string) bool {
 	}
 
 	for _, pat := range u.KeyPatterns {
-		if matched, _ := filepath.Match(pat, key); matched {
+		if glob.Match(pat, key) {
 			return true
 		}
 	}
@@ -236,6 +240,9 @@ func (u *User) CanAccessKey(key string) bool {
 
 // CanAccessChannel checks if user has permission to access the target Pub/Sub channel.
 func (u *User) CanAccessChannel(channel string) bool {
+	if u == nil {
+		return false
+	}
 	u.mu.RLock()
 	defer u.mu.RUnlock()
 
@@ -247,9 +254,89 @@ func (u *User) CanAccessChannel(channel string) bool {
 	}
 
 	for _, pat := range u.ChannelPatterns {
-		if matched, _ := filepath.Match(pat, channel); matched {
+		if glob.Match(pat, channel) {
 			return true
 		}
 	}
 	return false
+}
+
+// RuleSummary returns the space-joined key patterns, channel patterns and
+// command rules currently configured for the user.
+func (u *User) RuleSummary() (keys string, channels string, commands string) {
+	if u == nil {
+		return "", "", ""
+	}
+	u.mu.RLock()
+	defer u.mu.RUnlock()
+
+	if u.AllKeys {
+		keys = "~*"
+	} else {
+		parts := make([]string, 0, len(u.KeyPatterns))
+		for _, pat := range u.KeyPatterns {
+			parts = append(parts, "~"+pat)
+		}
+		keys = strings.Join(parts, " ")
+	}
+
+	if u.AllChannels {
+		channels = "&*"
+	} else {
+		parts := make([]string, 0, len(u.ChannelPatterns))
+		for _, pat := range u.ChannelPatterns {
+			parts = append(parts, "&"+pat)
+		}
+		channels = strings.Join(parts, " ")
+	}
+
+	var cmdParts []string
+	if u.AllCommands {
+		cmdParts = append(cmdParts, "+@all")
+	} else {
+		for _, name := range categoryNames(u.AllowedCategories) {
+			cmdParts = append(cmdParts, "+@"+name)
+		}
+		allowed := make([]string, 0, len(u.AllowedCommands))
+		for cmd := range u.AllowedCommands {
+			allowed = append(allowed, cmd)
+		}
+		sort.Strings(allowed)
+		for _, cmd := range allowed {
+			cmdParts = append(cmdParts, "+"+cmd)
+		}
+	}
+	for _, name := range categoryNames(u.DisallowedCategories) {
+		cmdParts = append(cmdParts, "-@"+name)
+	}
+	denied := make([]string, 0, len(u.DisallowedCommands))
+	for cmd := range u.DisallowedCommands {
+		denied = append(denied, cmd)
+	}
+	sort.Strings(denied)
+	for _, cmd := range denied {
+		cmdParts = append(cmdParts, "-"+cmd)
+	}
+	commands = strings.Join(cmdParts, " ")
+	return keys, channels, commands
+}
+
+func categoryNames(mask uint64) []string {
+	cats := []struct {
+		name string
+		flag uint64
+	}{
+		{"read", CatRead},
+		{"write", CatWrite},
+		{"admin", CatAdmin},
+		{"fast", CatFast},
+		{"pubsub", CatPubSub},
+	}
+	var names []string
+	for _, c := range cats {
+		if mask&c.flag != 0 {
+			names = append(names, c.name)
+		}
+	}
+	return names
 }
