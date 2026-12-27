@@ -27,6 +27,13 @@ type Listpack struct {
 // New returns an empty listpack.
 func New() *Listpack { return &Listpack{} }
 
+func (lp *Listpack) Clone() *Listpack {
+	if lp == nil {
+		return New()
+	}
+	return &Listpack{buf: bytes.Clone(lp.buf), n: lp.n}
+}
+
 // Len returns the number of elements.
 func (lp *Listpack) Len() int {
 	if lp == nil {

@@ -143,3 +143,38 @@ func TestStream_BlockingNotification(t *testing.T) {
 		t.Fatalf("blocking waiter was not awakened")
 	}
 }
+
+func TestStream_RangeValuesSurviveTrimAndChunkReuse(t *testing.T) {
+	s := NewStream()
+	want := []string{"orig-0000", "orig-0001", "orig-0002"}
+	for i, v := range want {
+		id := StreamID{Ms: 1000, Seq: uint64(i)}
+		if _, err := s.Add(id, []string{"k"}, [][]byte{[]byte(v)}, 0, false); err != nil {
+			t.Fatalf("Add %d failed: %v", i, err)
+		}
+	}
+
+	retained := s.Range(ZeroID, MaxID, 0, false)
+	if len(retained) != len(want) {
+		t.Fatalf("expected %d entries, got %d", len(want), len(retained))
+	}
+
+	if deleted := s.Trim(0, false); deleted != int64(len(want)) {
+		t.Fatalf("expected Trim to delete %d, got %d", len(want), deleted)
+	}
+	for i := 0; i < 1200; i++ {
+		id, err := ParseID("*", s.LastID())
+		if err != nil {
+			t.Fatalf("parse ID failed: %v", err)
+		}
+		if _, err := s.Add(id, []string{"k"}, [][]byte{[]byte("reused-value")}, 0, false); err != nil {
+			t.Fatalf("reuse Add %d failed: %v", i, err)
+		}
+	}
+
+	for i, e := range retained {
+		if string(e.Values[0]) != want[i] {
+			t.Fatalf("retained entry %d = %q after trim and reuse, want %q", i, e.Values[0], want[i])
+		}
+	}
+}

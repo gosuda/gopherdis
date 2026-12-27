@@ -19,6 +19,15 @@ type IntSet struct {
 // New returns an empty intset.
 func New() *IntSet { return &IntSet{} }
 
+func (is *IntSet) Clone() *IntSet {
+	if is == nil {
+		return New()
+	}
+	out := &IntSet{vals: make([]int64, len(is.vals))}
+	copy(out.vals, is.vals)
+	return out
+}
+
 // Parse reports whether s is the canonical decimal form of an int64, which is
 // the condition for a member to be storable in this encoding. Values such as
 // "012" or "+1" parse as numbers but do not render back identically, and Redis
