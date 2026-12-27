@@ -38,12 +38,20 @@ func (b *Backlog) Feed(data []byte) {
 		return
 	}
 
-	for i := int64(0); i < n; i++ {
-		b.buf[b.head] = data[i]
-		b.head = (b.head + 1) % b.size
+	b.lastOffset += n
+	if n > b.size {
+		data = data[n-b.size:]
+		n = b.size
 	}
 
-	b.lastOffset += n
+	if remaining := b.size - b.head; remaining >= n {
+		copy(b.buf[b.head:b.head+n], data[:n])
+	} else {
+		copy(b.buf[b.head:], data[:remaining])
+		copy(b.buf[:n-remaining], data[remaining:n])
+	}
+	b.head = (b.head + n) % b.size
+
 	if b.lastOffset-b.firstOffset > b.size {
 		b.firstOffset = b.lastOffset - b.size
 	}
@@ -79,8 +87,12 @@ func (b *Backlog) ReadFromOffset(offset int64) []byte {
 		startIdx += b.size
 	}
 
-	for i := int64(0); i < bytesToRead; i++ {
-		result[i] = b.buf[(startIdx+i)%b.size]
+	if startIdx+bytesToRead <= b.size {
+		copy(result, b.buf[startIdx:startIdx+bytesToRead])
+	} else {
+		first := b.size - startIdx
+		copy(result[:first], b.buf[startIdx:])
+		copy(result[first:], b.buf[:bytesToRead-first])
 	}
 
 	return result
