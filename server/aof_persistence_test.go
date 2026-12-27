@@ -2,6 +2,7 @@ package server
 
 import (
 	"path/filepath"
+	"strings"
 	"testing"
 
 	"github.com/gosuda/gopherdis/aof"
@@ -83,5 +84,86 @@ func TestEnableAOFRoundTrip(t *testing.T) {
 
 	if o, ok := second.DB.Get("myset"); ok && o.Type != object.OBJ_SET {
 		t.Errorf("myset reloaded with type %v", o.Type)
+	}
+}
+
+func TestEnableAOFRewritePreservesStreamOnReopen(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "appendonly.aof")
+
+	first := NewServer()
+	if err := first.EnableAOF(path, aof.FsyncAlways); err != nil {
+		t.Fatalf("EnableAOF: %v", err)
+	}
+	ctx := &commands.Context{DB: first.DB, AOF: first.AOF}
+
+	run := func(args ...string) []byte {
+		argv := make([][]byte, len(args))
+		for i, a := range args {
+			argv[i] = []byte(a)
+		}
+		reply := first.Commands.Execute(ctx, argv)
+		if len(reply) == 0 || reply[0] == '-' {
+			t.Fatalf("setup %q: %q", args, reply)
+		}
+		return reply
+	}
+
+	run("XADD", "s", "1000-0", "f", "v")
+	run("XADD", "s", "1000-1", "f", "v")
+	run("XADD", "s", "1000-2", "f", "v")
+	run("XDEL", "s", "1000-1")
+	run("XGROUP", "CREATE", "s", "g1", "0-0")
+	run("XREADGROUP", "GROUP", "g1", "alice", "COUNT", "1", "STREAMS", "s", ">")
+	run("XSETID", "s", "2000-0", "ENTRIESADDED", "10", "MAXDELETEDID", "1500-0")
+	run("XADD", "drained", "1000-0", "f", "v")
+	run("XTRIM", "drained", "MAXLEN", "0")
+
+	if err := first.aof.Rewrite(first.DB); err != nil {
+		t.Fatalf("Rewrite: %v", err)
+	}
+	if err := first.Close(); err != nil {
+		t.Fatalf("Close: %v", err)
+	}
+
+	second := NewServer()
+	if err := second.EnableAOF(path, aof.FsyncAlways); err != nil {
+		t.Fatalf("EnableAOF on reload: %v", err)
+	}
+	defer second.Close()
+
+	ctx2 := &commands.Context{DB: second.DB, AOF: second.AOF}
+	reply := func(args ...string) string {
+		argv := make([][]byte, len(args))
+		for i, a := range args {
+			argv[i] = []byte(a)
+		}
+		return string(second.Commands.Execute(ctx2, argv))
+	}
+
+	if got := reply("EXISTS", "drained"); got != ":1\r\n" {
+		t.Errorf("EXISTS drained after rewrite = %q, want %q", got, ":1\r\n")
+	}
+	if got := reply("XLEN", "s"); got != ":2\r\n" {
+		t.Errorf("XLEN s after rewrite = %q, want %q", got, ":2\r\n")
+	}
+
+	info := reply("XINFO", "STREAM", "s")
+	if !strings.Contains(info, "entries-added") || !strings.Contains(info, ":10") {
+		t.Errorf("XINFO STREAM s after rewrite missing entries-added :10: %q", info)
+	}
+	if !strings.Contains(info, "max-deleted") || !strings.Contains(info, "1500-0") {
+		t.Errorf("XINFO STREAM s after rewrite missing max-deleted 1500-0: %q", info)
+	}
+
+	pending := reply("XPENDING", "s", "g1", "-", "+", "10")
+	if !strings.Contains(pending, "alice") || !strings.Contains(pending, "1000-0") {
+		t.Errorf("XPENDING s g1 after rewrite = %q, want alice/1000-0", pending)
+	}
+
+	if got := reply("XADD", "drained", "1000-0", "f", "v"); !strings.HasPrefix(got, "-") {
+		t.Errorf("XADD drained 1000-0 after rewrite = %q, want error", got)
+	}
+	if got := reply("XADD", "drained", "1000-1", "f", "v"); strings.HasPrefix(got, "-") || !strings.Contains(got, "1000-1") {
+		t.Errorf("XADD drained 1000-1 after rewrite = %q, want success", got)
 	}
 }
