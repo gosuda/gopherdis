@@ -14,6 +14,7 @@ import (
 	"github.com/gosuda/gopherdis/datastruct/quicklist"
 	"github.com/gosuda/gopherdis/datastruct/set"
 	"github.com/gosuda/gopherdis/datastruct/skiplist"
+	"github.com/gosuda/gopherdis/datastruct/stream"
 	"github.com/gosuda/gopherdis/db"
 	"github.com/gosuda/gopherdis/object"
 	"github.com/gosuda/gopherdis/rdb/lzf"
@@ -337,6 +338,27 @@ func (enc *Encoder) WriteEntry(entry db.DBEntry) error {
 				return err
 			}
 		}
+
+	case object.OBJ_STREAM:
+		st, ok := obj.Ptr.(*stream.Stream)
+		if !ok || st == nil {
+			return fmt.Errorf("rdb: stream key %q has unsupported payload type %T", entry.Key, obj.Ptr)
+		}
+		prepared, err := prepareStreamPayload(st)
+		if err != nil {
+			return err
+		}
+		var valueType byte = TypeStreamListpacks
+		if prepared.extended {
+			valueType = TypeStreamListpacks2
+		}
+		if err := enc.writeByte(valueType); err != nil {
+			return err
+		}
+		if err := enc.WriteString(key); err != nil {
+			return err
+		}
+		return writePreparedStream(enc, prepared)
 	}
 
 	return nil

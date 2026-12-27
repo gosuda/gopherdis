@@ -1,28 +1,30 @@
 package rdb
 
-// CRC64-Jones polynomial used by Redis (0xad93d23594c935a9)
-const crc64Poly = uint64(0xad93d23594c935a9)
+import (
+	"hash/crc64"
+	"math/bits"
+)
 
-var crc64Table [256]uint64
+const jonesPolynomial = 0xad93d23594c935a9
 
-func init() {
-	for i := 0; i < 256; i++ {
-		crc := uint64(i)
-		for j := 0; j < 8; j++ {
-			if crc&1 == 1 {
-				crc = (crc >> 1) ^ crc64Poly
-			} else {
-				crc >>= 1
-			}
-		}
-		crc64Table[i] = crc
-	}
-}
+var (
+	redisCRC  = crc64.MakeTable(bits.Reverse64(jonesPolynomial))
+	legacyCRC = crc64.MakeTable(jonesPolynomial)
+)
 
-// CRC64 calculates the 64-bit CRC checksum matching Redis's crc64() function.
-func CRC64(crc uint64, data []byte) uint64 {
-	for _, b := range data {
-		crc = crc64Table[byte(crc)^b] ^ (crc >> 8)
+func updateCRC(crc uint64, table *crc64.Table, p []byte) uint64 {
+	for _, b := range p {
+		crc = table[byte(crc)^b] ^ (crc >> 8)
 	}
 	return crc
+}
+
+// CRC64 continues the Redis checksum, starting at zero for a new stream.
+func CRC64(crc uint64, p []byte) uint64 {
+	return updateCRC(crc, redisCRC, p)
+}
+
+// ValidDumpChecksum accepts both Redis and previously persisted Gopherdis dumps.
+func ValidDumpChecksum(payload []byte, want uint64) bool {
+	return CRC64(0, payload) == want || updateCRC(0, legacyCRC, payload) == want
 }
