@@ -2,6 +2,7 @@ name: Redis Compatibility
 
 env:
   REDIS_SUITE_TAG: "8.10.1"
+  REDIS_SUITE_SHA256: "60166c95ab7aedaa9dfe516de685be0a4dd87be95ded59ba429df14c13f1b663"
 
 on:
   push:
@@ -32,15 +33,18 @@ jobs:
       - name: go test -race
         run: go test -race -timeout 10m ./...
 
-      - name: Install C Redis
-        run: |
-          sudo apt-get update
-          sudo apt-get install -y lsb-release curl gpg
-          curl -fsSL https://packages.redis.io/gpg | sudo gpg --dearmor -o /usr/share/keyrings/redis-archive-keyring.gpg
-          echo "deb [signed-by=/usr/share/keyrings/redis-archive-keyring.gpg] https://packages.redis.io/deb $(lsb_release -cs) main" | sudo tee /etc/apt/sources.list.d/redis.list
-          sudo apt-get update
-          sudo apt-get install -y redis-server
-          redis-server --version
+      - name: Build the pinned Redis reference
+        run: &build-redis |
+          set -euo pipefail
+          archive="$RUNNER_TEMP/redis-$REDIS_SUITE_TAG.tar.gz"
+          src="$RUNNER_TEMP/redis-$REDIS_SUITE_TAG"
+          curl -fsSL --max-time 120 "https://download.redis.io/releases/redis-$REDIS_SUITE_TAG.tar.gz" -o "$archive"
+          printf '%s  %s\n' "$REDIS_SUITE_SHA256" "$archive" | sha256sum --check --strict -
+          tar -xzf "$archive" -C "$RUNNER_TEMP"
+          make -C "$src" -j2 BUILD_TLS=no MALLOC=libc OPTIMIZATION=-O2 redis-server redis-cli
+          "$src/src/redis-server" --version
+          "$src/src/redis-cli" --version
+          echo "$src/src" >> "$GITHUB_PATH"
 
       # Replays each command against both servers and compares the raw RESP
       # bytes, so a divergence fails the build.
@@ -58,23 +62,16 @@ jobs:
           go-version: "1.24"
           cache: true
 
-      - name: Install Tcl and redis-cli
+      - name: Install Tcl
         run: |
           sudo apt-get update
-          sudo apt-get install -y tcl tcl-tls lsb-release curl gpg
-          curl -fsSL https://packages.redis.io/gpg | sudo gpg --dearmor -o /usr/share/keyrings/redis-archive-keyring.gpg
-          echo "deb [signed-by=/usr/share/keyrings/redis-archive-keyring.gpg] https://packages.redis.io/deb $(lsb_release -cs) main" | sudo tee /etc/apt/sources.list.d/redis.list
-          sudo apt-get update
-          sudo apt-get install -y redis-tools
+          sudo apt-get install -y tcl tcl-tls
+
+      - name: Build the pinned Redis reference
+        run: *build-redis
 
       - name: Build gopherdis
         run: go build -o bin/gopherdis-server ./cmd/gopherdis-server
-
-      # Pinned to a release tag on purpose. The default branch is `unstable`,
-      # which carries unreleased commands, so tracking it would make the
-      # compatibility target move under us.
-      - name: Check out the official Redis test suite
-        run: git clone --depth 1 --branch ${{ env.REDIS_SUITE_TAG }} https://github.com/redis/redis.git /tmp/redis-src
 
       - name: Run all six official Tcl units
         run: |
@@ -84,17 +81,17 @@ jobs:
 
           for unit in unit/type/incr unit/networking unit/quit unit/keyspace unit/type/set unit/type/string; do
             (
-              "$GITHUB_WORKSPACE/bin/gopherdis-server" -port 16380 &
+              "$GITHUB_WORKSPACE/bin/gopherdis-server" -host 127.0.0.1 -port 16380 &
               GOPHERDIS_PID=$!
               trap 'kill "$GOPHERDIS_PID" 2>/dev/null || true; wait "$GOPHERDIS_PID" 2>/dev/null || true' EXIT
 
-              for i in $(seq 1 30); do
+              for _ in {1..30}; do
                 redis-cli -p 16380 PING >/dev/null 2>&1 && break
                 sleep 0.2
               done
               redis-cli -p 16380 PING
 
-              cd /tmp/redis-src
+              cd "$RUNNER_TEMP/redis-$REDIS_SUITE_TAG"
               # --singledb: gopherdis exposes a single database, so the suite must
               #   not try to SELECT 9 the way it does against stock Redis.
               # -needs:debug: those tests inspect Redis internals through DEBUG,
