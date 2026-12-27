@@ -1,6 +1,7 @@
 package db
 
 import (
+	"sort"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -34,6 +35,8 @@ type ShardedDB struct {
 	cronMu         sync.Mutex
 	txMu           sync.RWMutex // Synchronizes transactions and single operations
 	keyLocks       [NumKeyLocks]keyLock
+	listWaitMu     sync.Mutex
+	listWaiters    map[string]map[chan struct{}]struct{}
 }
 
 // NumKeyLocks is the size of the stripe of per-key mutexes handed out by LockKey.
@@ -48,27 +51,63 @@ type keyLock struct {
 	_ [56]byte
 }
 
+// keyStripe returns the index of the stripe guarding key.
+func keyStripe(key string) int {
+	return int(fnv32(key) % NumKeyLocks)
+}
+
 // LockKey acquires the stripe mutex guarding key. Command handlers use it to make
 // a read-modify-write sequence (INCR, HINCRBY, ZINCRBY, APPEND, the
 // "delete the key when the container became empty" tail of HDEL/LPOP/SREM/...)
 // atomic against other clients, since BeginOp only takes a shared lock.
 //
 // It sits between txMu and the shard locks in the lock hierarchy
-// (txMu -> key stripe -> shard), and it is NOT reentrant: a handler must lock
-// at most one key, and must not call another helper that locks a key.
+// (txMu -> key stripe -> shard), and it is NOT reentrant:
+// a handler must not call another helper that locks a key; handlers needing several keys use LockKeys.
 func (db *ShardedDB) LockKey(key string) {
-	db.keyLocks[fnv32(key)%NumKeyLocks].Lock()
+	db.keyLocks[keyStripe(key)].Lock()
 }
 
 // UnlockKey releases the stripe mutex guarding key.
 func (db *ShardedDB) UnlockKey(key string) {
-	db.keyLocks[fnv32(key)%NumKeyLocks].Unlock()
+	db.keyLocks[keyStripe(key)].Unlock()
+}
+
+// LockKeys acquires the stripe mutexes guarding keys and returns a function
+// that releases them. Duplicate keys (and distinct keys hashing to the same
+// stripe) are locked only once; stripes are locked in ascending index order
+// and released in reverse order.
+// It assumes callers already hold BeginOp/BeginTx so txMu -> stripe -> shard order is preserved.
+func (db *ShardedDB) LockKeys(keys ...string) func() {
+	stripes := make([]int, 0, len(keys))
+	for _, key := range keys {
+		stripes = append(stripes, keyStripe(key))
+	}
+	sort.Ints(stripes)
+	// Dedup adjacent equal stripes in place (stripes are sorted).
+	w := 0
+	for _, stripe := range stripes {
+		if w == 0 || stripe != stripes[w-1] {
+			stripes[w] = stripe
+			w++
+		}
+	}
+	stripes = stripes[:w]
+	for _, stripe := range stripes {
+		db.keyLocks[stripe].Lock()
+	}
+	return func() {
+		for i := len(stripes) - 1; i >= 0; i-- {
+			db.keyLocks[stripes[i]].Unlock()
+		}
+	}
 }
 
 // NewShardedDB creates and initializes a new ShardedDB instance.
 func NewShardedDB() *ShardedDB {
 	db := &ShardedDB{
 		evictionPolicy: int32(NoEviction),
+		listWaiters:    make(map[string]map[chan struct{}]struct{}),
 	}
 	for i := 0; i < NumShards; i++ {
 		db.shards[i].entries = make(map[string]*object.Robj)
@@ -225,7 +264,6 @@ func (db *ShardedDB) Set(key string, val *object.Robj) error {
 
 	s := db.getShard(key)
 	s.Lock()
-	defer s.Unlock()
 
 	if old, exists := s.entries[key]; exists {
 		db.subMem(estimateObjectSize(key, old))
@@ -234,6 +272,8 @@ func (db *ShardedDB) Set(key string, val *object.Robj) error {
 	delete(s.expires, key)
 	s.bumpVersion(db, key)
 	db.addMem(newSize)
+	s.Unlock()
+	db.NotifyListKey(key)
 	return nil
 }
 
@@ -257,7 +297,6 @@ func (db *ShardedDB) SetWithExpire(key string, val *object.Robj, ttl time.Durati
 	exp := time.Now().Add(ttl).UnixMilli()
 
 	s.Lock()
-	defer s.Unlock()
 
 	if old, exists := s.entries[key]; exists {
 		db.subMem(estimateObjectSize(key, old))
@@ -266,6 +305,8 @@ func (db *ShardedDB) SetWithExpire(key string, val *object.Robj, ttl time.Durati
 	s.expires[key] = exp
 	s.bumpVersion(db, key)
 	db.addMem(newSize)
+	s.Unlock()
+	db.NotifyListKey(key)
 	return nil
 }
 
@@ -281,7 +322,6 @@ func (db *ShardedDB) SetKeepTTL(key string, val *object.Robj) error {
 
 	s := db.getShard(key)
 	s.Lock()
-	defer s.Unlock()
 
 	if old, exists := s.entries[key]; exists {
 		db.subMem(estimateObjectSize(key, old))
@@ -289,6 +329,8 @@ func (db *ShardedDB) SetKeepTTL(key string, val *object.Robj) error {
 	s.entries[key] = val
 	s.bumpVersion(db, key)
 	db.addMem(newSize)
+	s.Unlock()
+	db.NotifyListKey(key)
 	return nil
 }
 
