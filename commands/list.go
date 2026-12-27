@@ -95,6 +95,7 @@ func lpushCommand(ctx *Context, argv [][]byte) []byte {
 	for i := 2; i < len(argv); i++ {
 		ql.LPush(argv[i])
 	}
+	ctx.DB.NotifyListKey(key)
 	return Integer(int64(ql.Len()))
 }
 
@@ -112,6 +113,7 @@ func rpushCommand(ctx *Context, argv [][]byte) []byte {
 	for i := 2; i < len(argv); i++ {
 		ql.RPush(argv[i])
 	}
+	ctx.DB.NotifyListKey(key)
 	return Integer(int64(ql.Len()))
 }
 
@@ -227,6 +229,9 @@ func lsetCommand(ctx *Context, argv [][]byte) []byte {
 	if err != nil {
 		return Error("value is not an integer or out of range")
 	}
+
+	ctx.DB.LockKey(key)
+	defer ctx.DB.UnlockKey(key)
 
 	ql, errReply := getListView(ctx, key)
 	if errReply != nil {

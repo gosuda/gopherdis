@@ -1,6 +1,8 @@
 package commands
 
 import (
+	"bytes"
+
 	"github.com/gosuda/gopherdis/datastruct/hll"
 	"github.com/gosuda/gopherdis/object"
 )
@@ -26,12 +28,17 @@ func init() {
 	})
 }
 
+func hllOwned(raw []byte) *hll.HLL {
+	if len(raw) >= hll.HLL_DENSE_SIZE+2 {
+		return hll.FromBytes(bytes.Clone(raw))
+	}
+	return hll.FromBytes(raw)
+}
+
 func pfaddCommand(ctx *Context, argv [][]byte) []byte {
 	key := string(argv[1])
 	var h *hll.HLL
 
-	// HLL registers are poked in place, so every PFADD/PFCOUNT touching the same
-	// key has to be serialised on the key lock.
 	ctx.DB.LockKey(key)
 	defer ctx.DB.UnlockKey(key)
 
@@ -40,11 +47,7 @@ func pfaddCommand(ctx *Context, argv [][]byte) []byte {
 		if obj.Type != object.OBJ_STRING {
 			return Error("WRONGTYPE Operation against a key holding the wrong kind of value")
 		}
-		if b, ok := obj.Ptr.([]byte); ok && len(b) >= hll.HLL_DENSE_SIZE {
-			h = hll.FromBytes(b)
-		} else {
-			h = hll.FromBytes(obj.Bytes())
-		}
+		h = hllOwned(obj.Bytes())
 	} else {
 		h = hll.NewHLL()
 	}
@@ -56,11 +59,10 @@ func pfaddCommand(ctx *Context, argv [][]byte) []byte {
 		}
 	}
 
-	// Always store the result: when the existing value was not a usable dense HLL,
-	// hll.FromBytes returned a detached copy, so skipping the write silently threw
-	// the update away while still replying :1.
-	if !exists || updated {
-		_ = ctx.DB.Set(key, object.CreateRawStringObject(h.Bytes()))
+	if !exists {
+		_ = ctx.DB.Set(key, object.CreateObject(object.OBJ_STRING, h.Bytes()))
+	} else if updated {
+		_ = ctx.DB.SetKeepTTL(key, object.CreateObject(object.OBJ_STRING, h.Bytes()))
 	}
 
 	if updated {
@@ -71,11 +73,8 @@ func pfaddCommand(ctx *Context, argv [][]byte) []byte {
 
 func pfcountCommand(ctx *Context, argv [][]byte) []byte {
 	if len(argv) == 2 {
-		// Single key fast path
 		key := string(argv[1])
 
-		// Count() refreshes the cached-cardinality bytes inside the stored blob,
-		// so even this read path must hold the key lock.
 		ctx.DB.LockKey(key)
 		defer ctx.DB.UnlockKey(key)
 
@@ -86,16 +85,10 @@ func pfcountCommand(ctx *Context, argv [][]byte) []byte {
 		if obj.Type != object.OBJ_STRING {
 			return Error("WRONGTYPE Operation against a key holding the wrong kind of value")
 		}
-		var h *hll.HLL
-		if b, ok := obj.Ptr.([]byte); ok && len(b) >= hll.HLL_DENSE_SIZE {
-			h = hll.FromBytes(b)
-		} else {
-			h = hll.FromBytes(obj.Bytes())
-		}
+		h := hllOwned(obj.Bytes())
 		return Integer(int64(h.Count()))
 	}
 
-	// Multi-key union estimation
 	merged := hll.NewHLL()
 	for i := 1; i < len(argv); i++ {
 		key := string(argv[i])
@@ -120,7 +113,6 @@ func pfmergeCommand(ctx *Context, argv [][]byte) []byte {
 
 	merged := hll.NewHLL()
 
-	// Merge dest key if it already exists
 	destObj, exists := ctx.DB.Get(destKey)
 	if exists {
 		if destObj.Type != object.OBJ_STRING {
@@ -129,7 +121,6 @@ func pfmergeCommand(ctx *Context, argv [][]byte) []byte {
 		merged.Merge(hll.FromBytes(destObj.Bytes()))
 	}
 
-	// Merge all source keys
 	for i := 2; i < len(argv); i++ {
 		srcKey := string(argv[i])
 		obj, exists := ctx.DB.Get(srcKey)
@@ -141,6 +132,6 @@ func pfmergeCommand(ctx *Context, argv [][]byte) []byte {
 		}
 	}
 
-	_ = ctx.DB.Set(destKey, object.CreateRawStringObject(merged.Bytes()))
+	_ = ctx.DB.Set(destKey, object.CreateObject(object.OBJ_STRING, merged.Bytes()))
 	return OK()
 }

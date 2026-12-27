@@ -7,7 +7,6 @@ import (
 	"strconv"
 	"strings"
 	"sync"
-	"sync/atomic"
 	"time"
 
 	"github.com/gosuda/gopherdis/db"
@@ -15,12 +14,6 @@ import (
 )
 
 var (
-	serverStartTime = time.Now()
-	slowlogMu       sync.RWMutex
-	slowlogEntries  []SlowlogEntry
-	slowlogMaxLen   = 128
-	slowlogIDSeq    atomic.Int64
-
 	configMu sync.RWMutex
 	configs  = map[string]string{
 		"maxmemory":               "0",
@@ -33,51 +26,6 @@ var (
 		"proto-max-bulk-len":      "536870912",
 	}
 )
-
-type SlowlogEntry struct {
-	ID         int64
-	Timestamp  int64
-	Duration   int64 // microseconds
-	Args       []string
-	ClientIP   string
-	ClientName string
-}
-
-func RecordSlowlog(durationUs int64, argv [][]byte, clientIP, clientName string) {
-	thresholdUs := int64(10000)
-	configMu.RLock()
-	if thStr, ok := configs["slowlog-log-slower-than"]; ok {
-		if th, err := strconv.ParseInt(thStr, 10, 64); err == nil {
-			thresholdUs = th
-		}
-	}
-	configMu.RUnlock()
-
-	if thresholdUs < 0 || durationUs < thresholdUs {
-		return
-	}
-
-	args := make([]string, len(argv))
-	for i, a := range argv {
-		args[i] = string(a)
-	}
-
-	entry := SlowlogEntry{
-		ID:         slowlogIDSeq.Add(1),
-		Timestamp:  time.Now().Unix(),
-		Duration:   durationUs,
-		Args:       args,
-		ClientIP:   clientIP,
-		ClientName: clientName,
-	}
-
-	slowlogMu.Lock()
-	if len(slowlogEntries) >= slowlogMaxLen {
-		slowlogEntries = slowlogEntries[1:]
-	}
-	slowlogEntries = append(slowlogEntries, entry)
-	slowlogMu.Unlock()
-}
 
 func init() {
 	DefaultTable.Register(&Command{
@@ -147,6 +95,12 @@ func init() {
 		Handler: monitorCommand,
 		Arity:   1,
 		Flags:   FlagAdmin,
+	})
+	DefaultTable.Register(&Command{
+		Name:    "reset",
+		Handler: resetCommand,
+		Arity:   1,
+		Flags:   FlagFast,
 	})
 }
 
@@ -242,7 +196,10 @@ func infoCommand(ctx *Context, argv [][]byte) []byte {
 	}
 
 	var sb strings.Builder
-	uptime := int64(time.Since(serverStartTime).Seconds())
+	uptime := int64(0)
+	if ctx != nil && ctx.Metrics != nil {
+		uptime = int64(time.Since(ctx.Metrics.StartedAt()).Seconds())
+	}
 
 	// Report the runtime's numbers as they are. Forcing runtime.GC() plus
 	// debug.FreeOSMemory() here made every metrics scrape a stop-the-world pause
@@ -261,6 +218,19 @@ func infoCommand(ctx *Context, argv [][]byte) []byte {
 		role = "slave"
 	}
 
+	connectedClients := int64(0)
+	totalConnections := int64(0)
+	totalCommands := int64(0)
+	tcpPort := int64(6379)
+	if ctx != nil && ctx.Metrics != nil {
+		connectedClients = int64(ctx.Metrics.ConnectedClients())
+		totalConnections = int64(ctx.Metrics.ConnectionsReceived())
+		totalCommands = int64(ctx.Metrics.CommandsProcessed())
+		if p := ctx.Metrics.Port(); p > 0 {
+			tcpPort = int64(p)
+		}
+	}
+
 	if section == "all" || section == "server" || section == "default" {
 		sb.WriteString("# Server\r\n")
 		sb.WriteString("redis_version:7.2.0\r\n")
@@ -268,13 +238,12 @@ func infoCommand(ctx *Context, argv [][]byte) []byte {
 		sb.WriteString("os:linux\r\n")
 		sb.WriteString(fmt.Sprintf("uptime_in_seconds:%d\r\n", uptime))
 		sb.WriteString(fmt.Sprintf("uptime_in_days:%d\r\n", uptime/86400))
-		sb.WriteString("tcp_port:6379\r\n")
+		sb.WriteString(fmt.Sprintf("tcp_port:%d\r\n", tcpPort))
 	}
 
 	if section == "all" || section == "clients" || section == "default" {
 		sb.WriteString("# Clients\r\n")
-		sb.WriteString("connected_clients:1\r\n")
-		sb.WriteString("blocked_clients:0\r\n")
+		sb.WriteString(fmt.Sprintf("connected_clients:%d\r\n", connectedClients))
 	}
 
 	if section == "all" || section == "memory" || section == "default" {
@@ -300,9 +269,8 @@ func infoCommand(ctx *Context, argv [][]byte) []byte {
 		if ctx != nil && ctx.DB != nil {
 			sb.WriteString(fmt.Sprintf("expired_keys:%d\r\n", ctx.DB.ExpiredKeys()))
 		}
-		sb.WriteString("total_connections_received:1\r\n")
-		sb.WriteString("total_commands_processed:1\r\n")
-		sb.WriteString("instantaneous_ops_per_sec:0\r\n")
+		sb.WriteString(fmt.Sprintf("total_connections_received:%d\r\n", totalConnections))
+		sb.WriteString(fmt.Sprintf("total_commands_processed:%d\r\n", totalCommands))
 	}
 
 	if section == "all" || section == "replication" || section == "default" {
@@ -321,7 +289,7 @@ func infoCommand(ctx *Context, argv [][]byte) []byte {
 	if section == "all" || section == "cluster" || section == "default" {
 		sb.WriteString("# Cluster\r\n")
 		clusterEnabled := "0"
-		if ctx != nil && ctx.Cluster != nil && ctx.Cluster.ClusterEnabled {
+		if ctx != nil && ctx.Cluster != nil && ctx.Cluster.Enabled() {
 			clusterEnabled = "1"
 		}
 		sb.WriteString(fmt.Sprintf("cluster_enabled:%s\r\n", clusterEnabled))
@@ -365,15 +333,28 @@ func clientCommand(ctx *Context, argv [][]byte) []byte {
 
 	switch subCmd {
 	case "LIST":
-		user := "default"
-		if ctx.User != nil {
-			user = ctx.User.Name
+		if ctx == nil || ctx.Metrics == nil {
+			return BulkString([]byte{})
 		}
-		line := fmt.Sprintf("id=1 addr=127.0.0.1:0 fd=6 name= age=10 idle=0 flags=N db=0 sub=0 psub=0 multi=-1 qbuf=0 qbuf-free=20474 argv-mem=0 obl=0 oll=0 omem=0 events=r cmd=client user=%s redir=-1 resp=2\n", user)
-		return BulkString([]byte(line))
+		var sb strings.Builder
+		for _, client := range ctx.Metrics.Clients() {
+			flags := "N"
+			if client.SubCount > 0 {
+				flags = "s"
+			}
+			resp := client.Proto
+			if resp == 0 {
+				resp = 2
+			}
+			fmt.Fprintf(&sb, "id=%d addr=%s fd=-1 name= age=%d idle=%d flags=%s db=0 sub=%d psub=0 multi=%d qbuf=0 qbuf-free=0 argv-mem=0 obl=0 oll=0 omem=0 events=r cmd=%s user=default redir=-1 resp=%d\n", client.ID, client.Addr, client.AgeSeconds, client.IdleSeconds, flags, client.SubCount, client.MultiQueued, client.Cmd, resp)
+		}
+		return BulkString([]byte(sb.String()))
 
 	case "ID":
-		return Integer(1)
+		if ctx == nil {
+			return Integer(0)
+		}
+		return Integer(int64(ctx.ClientID))
 
 	case "SETNAME":
 		return OK()
@@ -394,28 +375,26 @@ func clientCommand(ctx *Context, argv [][]byte) []byte {
 
 func slowlogCommand(ctx *Context, argv [][]byte) []byte {
 	subCmd := strings.ToUpper(string(argv[1]))
-
+	metrics := legacySlowlog
+	if ctx != nil && ctx.Metrics != nil {
+		metrics = ctx.Metrics
+	}
 	switch subCmd {
 	case "GET":
-		slowlogMu.RLock()
-		defer slowlogMu.RUnlock()
-
-		max := len(slowlogEntries)
+		entries := metrics.slowlogEntriesSnapshot()
+		max := len(entries)
 		if len(argv) >= 3 {
-			if count, err := strconv.Atoi(string(argv[2])); err == nil && count < max {
+			if count, err := strconv.Atoi(string(argv[2])); err == nil && count >= 0 && count < max {
 				max = count
 			}
 		}
-
 		replies := make([][]byte, 0, max)
-		// Return entries in reverse chronological order
-		for i := len(slowlogEntries) - 1; i >= 0 && len(replies) < max; i-- {
-			e := slowlogEntries[i]
+		for i := len(entries) - 1; i >= 0 && len(replies) < max; i-- {
+			e := entries[i]
 			argsArray := make([][]byte, len(e.Args))
 			for j, a := range e.Args {
 				argsArray[j] = BulkString([]byte(a))
 			}
-
 			entryArray := [][]byte{
 				Integer(e.ID),
 				Integer(e.Timestamp),
@@ -427,18 +406,11 @@ func slowlogCommand(ctx *Context, argv [][]byte) []byte {
 			replies = append(replies, Array(entryArray))
 		}
 		return Array(replies)
-
 	case "LEN":
-		slowlogMu.RLock()
-		defer slowlogMu.RUnlock()
-		return Integer(int64(len(slowlogEntries)))
-
+		return Integer(metrics.SlowlogLen())
 	case "RESET":
-		slowlogMu.Lock()
-		slowlogEntries = make([]SlowlogEntry, 0, slowlogMaxLen)
-		slowlogMu.Unlock()
+		metrics.ResetSlowlog()
 		return OK()
-
 	default:
 		return Error(fmt.Sprintf("unknown subcommand '%s'", subCmd))
 	}
@@ -482,9 +454,18 @@ func configCommand(ctx *Context, argv [][]byte) []byte {
 		configMu.RLock()
 		defer configMu.RUnlock()
 
+		target := legacySlowlog
+		if ctx != nil && ctx.Metrics != nil {
+			target = ctx.Metrics
+		}
 		var replies [][]byte
 		for k, v := range configs {
 			if pattern == "*" || pattern == k || strings.Contains(k, pattern) {
+				if k == "slowlog-log-slower-than" {
+					v = strconv.FormatInt(target.SlowlogThresholdUs(), 10)
+				} else if k == "slowlog-max-len" {
+					v = strconv.FormatInt(target.SlowlogMaxLen(), 10)
+				}
 				replies = append(replies, BulkString([]byte(k)), BulkString([]byte(v)))
 			}
 		}
@@ -514,6 +495,22 @@ func configCommand(ctx *Context, argv [][]byte) []byte {
 				configs[param] = val
 				configMu.Unlock()
 				return OK()
+			}
+		}
+
+		if param == "slowlog-log-slower-than" || param == "slowlog-max-len" {
+			n, err := strconv.ParseInt(val, 10, 64)
+			if err != nil {
+				return Error("Invalid argument '" + val + "' for CONFIG SET '" + param + "'")
+			}
+			target := legacySlowlog
+			if ctx != nil && ctx.Metrics != nil {
+				target = ctx.Metrics
+			}
+			if param == "slowlog-log-slower-than" {
+				target.SetSlowlogThresholdUs(n)
+			} else {
+				target.SetSlowlogMaxLen(n)
 			}
 		}
 
@@ -562,5 +559,36 @@ func commandCommand(ctx *Context, argv [][]byte) []byte {
 }
 
 func monitorCommand(ctx *Context, argv [][]byte) []byte {
+	if ctx == nil || ctx.Metrics == nil || ctx.Done == nil || ctx.ClientID == 0 {
+		return Error("ERR MONITOR requires an active connection")
+	}
+	if ctx.Metrics.MonitorSubFor(ctx.ClientID) != nil {
+		return Error("ERR MONITOR already active")
+	}
+	ctx.Metrics.registerMonitor(ctx.ClientID)
 	return OK()
+}
+
+func resetCommand(ctx *Context, _ [][]byte) []byte {
+	if ctx.Tx != nil {
+		ctx.Tx.Reset(ctx.DB)
+	}
+	ctx.InTxExecution = false
+	if ctx.PubSub != nil && ctx.Sub != nil {
+		ctx.PubSub.UnsubscribeAll(ctx.Sub)
+	}
+	if ctx.Metrics != nil {
+		ctx.Metrics.UnregisterMonitor(ctx.ClientID)
+		ctx.Metrics.ResetClientSession(ctx.ClientID)
+	}
+	ctx.Proto = 2
+	if ctx.Sub != nil {
+		ctx.Sub.SetProto(2)
+	}
+	if ctx.ACL != nil {
+		if defaultUser := ctx.ACL.GetUser("default"); defaultUser != nil {
+			ctx.User = defaultUser
+		}
+	}
+	return []byte("+RESET\r\n")
 }

@@ -54,45 +54,41 @@ func setbitCommand(ctx *Context, argv [][]byte) []byte {
 		return Error("bit is not an integer or out of range")
 	}
 
-	byteIdx := int(offset / 8)
-	bitIdx := 7 - (offset % 8)
-
 	ctx.DB.LockKey(key)
 	defer ctx.DB.UnlockKey(key)
 
 	obj, exists := ctx.DB.Get(key)
-	if exists && obj != nil {
-		if obj.Type != object.OBJ_STRING {
-			return Error("WRONGTYPE Operation against a key holding the wrong kind of value")
-		}
-		if b, ok := obj.Ptr.([]byte); ok && byteIdx < len(b) {
-			oldBit := int((b[byteIdx] >> bitIdx) & 1)
-			if val == 1 {
-				b[byteIdx] |= (1 << bitIdx)
-			} else {
-				b[byteIdx] &= ^(1 << bitIdx)
-			}
-			return Integer(int64(oldBit))
-		}
+	if exists && obj != nil && obj.Type != object.OBJ_STRING {
+		return Error("WRONGTYPE Operation against a key holding the wrong kind of value")
 	}
 
-	var rawBytes []byte
+	byteIdx := int(offset / 8)
+	bitIdx := 7 - (offset % 8)
+
+	var raw []byte
 	if exists && obj != nil {
-		if b, ok := obj.Ptr.([]byte); ok {
-			rawBytes = b
-		} else {
-			rawBytes = obj.Bytes()
-		}
+		raw = obj.Bytes()
 	}
 
-	newBytes, oldBit := bitmap.SetBit(rawBytes, offset, val)
+	oldBit := 0
+	if byteIdx < len(raw) {
+		oldBit = int((raw[byteIdx] >> bitIdx) & 1)
+	}
+	if byteIdx < len(raw) && val == oldBit {
+		return Integer(int64(oldBit))
+	}
+
+	size := len(raw)
+	if byteIdx+1 > size {
+		size = byteIdx + 1
+	}
+	newBytes := make([]byte, size)
+	copy(newBytes, raw)
+	newBytes, oldBit = bitmap.SetBit(newBytes, offset, val)
 	if exists && obj != nil {
-		// Publish the grown buffer through the shard lock rather than assigning
-		// obj.Ptr directly: Ptr is a two-word interface and a reader that is
-		// type-asserting it concurrently can otherwise observe a torn value.
 		_ = ctx.DB.SetKeepTTL(key, object.CreateObject(object.OBJ_STRING, newBytes))
 	} else {
-		_ = ctx.DB.Set(key, object.CreateRawStringObject(newBytes))
+		_ = ctx.DB.Set(key, object.CreateObject(object.OBJ_STRING, newBytes))
 	}
 
 	return Integer(int64(oldBit))
@@ -216,6 +212,9 @@ func bitopCommand(ctx *Context, argv [][]byte) []byte {
 		return Error("BITOP NOT takes exactly one source key")
 	}
 
+	ctx.DB.LockKey(destKey)
+	defer ctx.DB.UnlockKey(destKey)
+
 	srcs := make([][]byte, 0, len(argv)-3)
 	for i := 3; i < len(argv); i++ {
 		srcKey := string(argv[i])
@@ -230,12 +229,9 @@ func bitopCommand(ctx *Context, argv [][]byte) []byte {
 		}
 	}
 
-	ctx.DB.LockKey(destKey)
-	defer ctx.DB.UnlockKey(destKey)
-
 	dst := bitmap.BitOp(op, srcs)
 	if len(dst) > 0 {
-		_ = ctx.DB.Set(destKey, object.CreateRawStringObject(dst))
+		_ = ctx.DB.Set(destKey, object.CreateObject(object.OBJ_STRING, dst))
 	} else {
 		_ = ctx.DB.Del(destKey)
 	}

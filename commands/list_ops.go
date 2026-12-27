@@ -36,6 +36,7 @@ func storeList(ctx *Context, key string, items [][]byte) {
 		return
 	}
 	l.replaceAll(items)
+	ctx.DB.NotifyListKey(key)
 }
 
 func linsertCommand(ctx *Context, argv [][]byte) []byte {
@@ -285,21 +286,8 @@ func lmoveGeneric(ctx *Context, src, dst, from, to string) []byte {
 		return Error("syntax error")
 	}
 
-	// Order the stripe locks so two mirrored LMOVEs cannot deadlock.
-	first, second := src, dst
-	if first > second {
-		first, second = second, first
-	}
-	ctx.DB.LockKey(first)
-	if second != first {
-		ctx.DB.LockKey(second)
-	}
-	defer func() {
-		if second != first {
-			ctx.DB.UnlockKey(second)
-		}
-		ctx.DB.UnlockKey(first)
-	}()
+	unlock := ctx.DB.LockKeys(src, dst)
+	defer unlock()
 
 	srcList, errReply := getListView(ctx, src)
 	if errReply != nil {
@@ -308,7 +296,8 @@ func lmoveGeneric(ctx *Context, src, dst, from, to string) []byte {
 	if srcList == nil {
 		return NullBulkString()
 	}
-	if dstObj, ok := ctx.DB.Get(dst); ok && dstObj != nil && dstObj.Type != object.OBJ_LIST {
+	dstObj, dstExists := ctx.DB.Get(dst)
+	if dstExists && dstObj != nil && dstObj.Type != object.OBJ_LIST {
 		return Error("WRONGTYPE Operation against a key holding the wrong kind of value")
 	}
 
@@ -335,6 +324,10 @@ func lmoveGeneric(ctx *Context, src, dst, from, to string) []byte {
 		dstList.LPush(val)
 	} else {
 		dstList.RPush(val)
+	}
+	ctx.DB.NotifyListKey(dst)
+	if dstExists {
+		ctx.DB.Touch(dst)
 	}
 	return BulkString(val)
 }
@@ -368,6 +361,7 @@ func pushxGeneric(ctx *Context, argv [][]byte, left bool) []byte {
 			ql.RPush(argv[i])
 		}
 	}
+	ctx.DB.NotifyListKey(key)
 	return Integer(int64(ql.Len()))
 }
 

@@ -91,7 +91,7 @@ func memoryCommand(ctx *Context, argv [][]byte) []byte {
 		return OK()
 
 	case "DOCTOR":
-		report := "Hi Sam, this Nedis instance has no memory fragmentation and is running smoothly."
+		report := "Hi Sam, this gopherdis instance has no memory fragmentation and is running smoothly."
 		return BulkString([]byte(report))
 
 	default:
@@ -118,7 +118,7 @@ func latencyCommand(ctx *Context, argv [][]byte) []byte {
 		return BulkString([]byte(report))
 
 	case "GRAPH":
-		graph := "Nedis Latency Graph:\n0ms |---------------------- (optimal)\n"
+		graph := "gopherdis Latency Graph:\n0ms |---------------------- (optimal)\n"
 		return BulkString([]byte(graph))
 
 	default:
@@ -143,7 +143,7 @@ func debugCommand(ctx *Context, argv [][]byte) []byte {
 			return Error("no such key")
 		}
 		info := fmt.Sprintf("Value at:0x7f000000 refcount:1 encoding:%s serializedlength:%d lru:0 lru_seconds_idle:0",
-			obj.TypeName(), len(obj.String()))
+			obj.EncodingName(), len(obj.String()))
 		return SimpleString(info)
 
 	case "DIGEST":

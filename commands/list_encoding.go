@@ -95,7 +95,12 @@ func (l *listView) LSet(i int, val []byte) bool {
 	if i < 0 || i >= n {
 		return false
 	}
-	return l.lp.ReplaceAt(i, val)
+	l.lp = l.lp.Clone()
+	if !l.lp.ReplaceAt(i, val) {
+		return false
+	}
+	l.publish(l.lp, object.OBJ_ENCODING_LISTPACK)
+	return true
 }
 
 func (l *listView) LPush(val []byte) {
@@ -106,7 +111,9 @@ func (l *listView) LPush(val []byte) {
 		l.ql.LPush(val)
 		return
 	}
+	l.lp = l.lp.Clone()
 	l.lp.InsertAt(0, bytes.Clone(val))
+	l.publish(l.lp, object.OBJ_ENCODING_LISTPACK)
 }
 
 func (l *listView) RPush(val []byte) {
@@ -117,7 +124,9 @@ func (l *listView) RPush(val []byte) {
 		l.ql.RPush(val)
 		return
 	}
+	l.lp = l.lp.Clone()
 	l.lp.Append(bytes.Clone(val))
+	l.publish(l.lp, object.OBJ_ENCODING_LISTPACK)
 }
 
 func (l *listView) LPop() ([]byte, bool) {
@@ -128,7 +137,9 @@ func (l *listView) LPop() ([]byte, bool) {
 		return nil, false
 	}
 	v := bytes.Clone(l.lp.Get(0))
+	l.lp = l.lp.Clone()
 	l.lp.DeleteRange(0, 1)
+	l.publish(l.lp, object.OBJ_ENCODING_LISTPACK)
 	return v, true
 }
 
@@ -141,7 +152,9 @@ func (l *listView) RPop() ([]byte, bool) {
 		return nil, false
 	}
 	v := bytes.Clone(l.lp.Get(n - 1))
+	l.lp = l.lp.Clone()
 	l.lp.DeleteRange(n-1, 1)
+	l.publish(l.lp, object.OBJ_ENCODING_LISTPACK)
 	return v, true
 }
 
@@ -191,9 +204,11 @@ func (l *listView) promote() {
 }
 
 func (l *listView) publish(ptr any, enc object.ObjectEncoding) {
-	l.obj.Encoding = enc
 	if l.ctx == nil || l.ctx.DB == nil {
-		l.obj.Ptr = ptr
+		if l.obj != nil {
+			l.obj.Ptr = ptr
+			l.obj.Encoding = enc
+		}
 		return
 	}
 	_ = l.ctx.DB.SetKeepTTL(l.key, &object.Robj{

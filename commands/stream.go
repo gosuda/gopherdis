@@ -386,6 +386,8 @@ func xgroupCommand(ctx *Context, argv [][]byte) []byte {
 		groupName := string(argv[3])
 		startStr := string(argv[4])
 
+		ctx.DB.LockKey(key)
+		defer ctx.DB.UnlockKey(key)
 		s, errReply := getOrCreateStream(ctx, key, true)
 		if errReply != nil {
 			return errReply
@@ -465,9 +467,7 @@ func xgroupCommand(ctx *Context, argv [][]byte) []byte {
 	}
 }
 
-// blockPollInterval is how often a blocked XREAD rechecks its streams. Polling
-// covers the keys past keys[0], which have no registered waiter, and streams that
-// do not exist yet.
+// Recheck secondary, missing or replaced streams with no active waiter.
 const blockPollInterval = 20 * time.Millisecond
 
 func xreadCommand(ctx *Context, argv [][]byte) []byte {
@@ -531,98 +531,66 @@ func xreadCommand(ctx *Context, argv [][]byte) []byte {
 		}
 	}
 
-	// Fetch entries
 	fetch := func() [][]byte {
 		var results [][]byte
 		for i, k := range keys {
 			s, _ := getOrCreateStream(ctx, k, false)
-			if s != nil {
-				// Exclusive range > startID
-				entries := s.Range(startIDs[i], stream.MaxID, count+1, false)
-				filtered := make([]stream.StreamEntry, 0, len(entries))
-				for _, e := range entries {
-					if e.ID.Compare(startIDs[i]) > 0 {
-						filtered = append(filtered, e)
-						if count > 0 && len(filtered) >= count {
-							break
-						}
-					}
-				}
-				if len(filtered) > 0 {
-					results = append(results, Array([][]byte{
-						BulkString([]byte(k)),
-						formatStreamEntries(filtered),
-					}))
-				}
+			if s == nil || startIDs[i] == stream.MaxID {
+				continue
+			}
+			after := startIDs[i]
+			after.Seq++
+			if after.Seq == 0 {
+				after.Ms++
+			}
+			entries := s.Range(after, stream.MaxID, count, false)
+			if len(entries) > 0 {
+				results = append(results, Array([][]byte{BulkString([]byte(k)), formatStreamEntries(entries)}))
 			}
 		}
 		return results
 	}
-
-	results := fetch()
-	if len(results) > 0 || blockMs < 0 {
-		if len(results) == 0 {
-			return Array(nil)
-		}
+	if results := fetch(); len(results) != 0 || blockMs < 0 || ctx.InTxExecution {
 		return Array(results)
 	}
-
-	// Handle BLOCK wait.
-	//
-	// Do not create the stream: XREAD is a read and must not leave a phantom key
-	// behind. When the key does not exist yet there is no waiter to register on,
-	// so fall back to polling, which also covers the streams other than keys[0]
-	// that the single registered waiter never sees.
-	var wakeCh <-chan struct{}
+	done := ctx.Done
+	var wake <-chan struct{}
 	if s, _ := getOrCreateStream(ctx, keys[0], false); s != nil {
 		waiter := s.RegisterWaiter()
 		defer s.UnregisterWaiter(waiter)
-		wakeCh = waiter.WakeCh
+		wake = waiter.WakeCh
 	}
-
-	// The operation lock must not be held while parked. It is the same lock
-	// EXEC/EVAL take exclusively, so blocking here with it held stalls every
-	// transaction on the server for the whole BLOCK duration.
-	opLocked := ctx != nil && ctx.DB != nil && !ctx.InTxExecution
-	if opLocked {
-		ctx.DB.EndOp()
-		defer ctx.DB.BeginOp() // Execute's own deferred EndOp still has to pair up
+	if results := fetch(); len(results) > 0 {
+		return Array(results)
 	}
-
-	lockedFetch := func() [][]byte {
-		if opLocked {
-			ctx.DB.BeginOp()
-			defer ctx.DB.EndOp()
-		}
-		return fetch()
+	select {
+	case <-done:
+		return NullArray()
+	default:
 	}
-
-	// BLOCK 0 means "wait forever" in Redis; a nil channel never fires.
-	var timeoutCh <-chan time.Time
+	ctx.DB.EndOp()
+	defer ctx.DB.BeginOp()
+	var timeout <-chan time.Time
 	if blockMs > 0 {
 		timer := time.NewTimer(time.Duration(blockMs) * time.Millisecond)
 		defer timer.Stop()
-		timeoutCh = timer.C
+		timeout = timer.C
 	}
-
-	// A registered waiter only covers keys[0] and only while that stream object
-	// stays alive, so poll when it cannot be trusted on its own. A single existing
-	// stream stays purely event-driven.
-	var pollCh <-chan time.Time
-	if wakeCh == nil || len(keys) > 1 {
-		poll := time.NewTicker(blockPollInterval)
-		defer poll.Stop()
-		pollCh = poll.C
-	}
-
+	poll := time.NewTicker(blockPollInterval)
+	defer poll.Stop()
 	for {
 		select {
-		case <-wakeCh:
-		case <-pollCh:
-		case <-timeoutCh:
+		case <-timeout:
 			return NullArray()
+		case <-done:
+			return NullArray()
+		case <-wake:
+		case <-poll.C:
 		}
-		if results = lockedFetch(); len(results) > 0 {
+		ctx.DB.BeginOp()
+		results := fetch()
+		ctx.DB.EndOp()
+		if len(results) > 0 {
 			return Array(results)
 		}
 	}

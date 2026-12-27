@@ -132,11 +132,15 @@ func (z *zsetView) Add(member string, score float64) (added bool, updated bool) 
 		}
 		// The listpack stays score ordered, so a changed score is removed and
 		// reinserted at its new position rather than edited in place.
+		z.lp = z.lp.Clone()
 		z.lp.DeleteRange(i, 2)
 		z.insertOrdered(member, scoreStr, score)
+		z.publish(z.lp, object.OBJ_ENCODING_LISTPACK)
 		return false, true
 	}
+	z.lp = z.lp.Clone()
 	z.insertOrdered(member, scoreStr, score)
+	z.publish(z.lp, object.OBJ_ENCODING_LISTPACK)
 	return true, false
 }
 
@@ -162,7 +166,9 @@ func (z *zsetView) Remove(member string) bool {
 	if i < 0 {
 		return false
 	}
+	z.lp = z.lp.Clone()
 	z.lp.DeleteRange(i, 2)
+	z.publish(z.lp, object.OBJ_ENCODING_LISTPACK)
 	return true
 }
 
@@ -187,9 +193,11 @@ func (z *zsetView) promote() {
 }
 
 func (z *zsetView) publish(ptr any, enc object.ObjectEncoding) {
-	z.obj.Encoding = enc
 	if z.ctx == nil || z.ctx.DB == nil {
-		z.obj.Ptr = ptr
+		if z.obj != nil {
+			z.obj.Ptr = ptr
+			z.obj.Encoding = enc
+		}
 		return
 	}
 	_ = z.ctx.DB.SetKeepTTL(z.key, &object.Robj{

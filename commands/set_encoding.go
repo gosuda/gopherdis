@@ -15,12 +15,13 @@ import (
 // the listpack thresholds it becomes a hash table. Conversions only go
 // forward, never back.
 type setView struct {
-	ctx *Context
-	key string
-	obj *object.Robj
-	is  *intset.IntSet
-	lp  *listpack.Listpack
-	s   *set.Set
+	ctx         *Context
+	key         string
+	obj         *object.Robj
+	is          *intset.IntSet
+	lp          *listpack.Listpack
+	s           *set.Set
+	unpublished bool
 }
 
 func (v *setView) Card() int {
@@ -82,7 +83,12 @@ func (v *setView) addOne(m string) bool {
 	if v.is != nil {
 		n, isInt := intset.Parse(m)
 		if isInt && v.is.Len() < encoding.SetMaxIntsetEntries() {
-			return v.is.Add(n)
+			v.is = v.is.Clone()
+			addedInt := v.is.Add(n)
+			if addedInt {
+				v.publish(v.is, object.OBJ_ENCODING_INTSET)
+			}
+			return addedInt
 		}
 		// A non-integer member, or one past the limit, leaves intset behind.
 		if len(m) <= encoding.SetMaxListpackValue() &&
@@ -98,12 +104,18 @@ func (v *setView) addOne(m string) bool {
 			v.lp.Len() >= encoding.SetMaxListpackEntries() {
 			v.toHashSet()
 		} else {
+			v.lp = v.lp.Clone()
 			v.lp.Append([]byte(m))
+			v.publish(v.lp, object.OBJ_ENCODING_LISTPACK)
 			return true
 		}
 	}
 
-	return v.s.Add(m) > 0
+	added := v.s.Add(m) > 0
+	if added && v.unpublished {
+		v.publish(v.s, object.OBJ_ENCODING_HT)
+	}
+	return added
 }
 
 func (v *setView) Remove(members ...string) int {
@@ -111,14 +123,24 @@ func (v *setView) Remove(members ...string) int {
 	for _, m := range members {
 		switch {
 		case v.s != nil:
-			removed += v.s.Remove(m)
+			if v.s.Remove(m) > 0 {
+				removed++
+				if v.unpublished {
+					v.publish(v.s, object.OBJ_ENCODING_HT)
+				}
+			}
 		case v.lp != nil:
 			if i := v.lp.Find([]byte(m), 0, 1); i >= 0 {
+				v.lp = v.lp.Clone()
 				v.lp.DeleteRange(i, 1)
+				v.publish(v.lp, object.OBJ_ENCODING_LISTPACK)
 				removed++
 			}
 		default:
-			if n, ok := intset.Parse(m); ok && v.is.Remove(n) {
+			if n, ok := intset.Parse(m); ok && v.is.Contains(n) {
+				v.is = v.is.Clone()
+				v.is.Remove(n)
+				v.publish(v.is, object.OBJ_ENCODING_INTSET)
 				removed++
 			}
 		}
@@ -154,9 +176,12 @@ func (v *setView) toHashSet() {
 }
 
 func (v *setView) publish(ptr any, enc object.ObjectEncoding) {
-	v.obj.Encoding = enc
 	if v.ctx == nil || v.ctx.DB == nil {
-		v.obj.Ptr = ptr
+		if v.obj != nil {
+			v.obj.Ptr = ptr
+			v.obj.Encoding = enc
+		}
+		v.unpublished = false
 		return
 	}
 	_ = v.ctx.DB.SetKeepTTL(v.key, &object.Robj{
@@ -164,6 +189,7 @@ func (v *setView) publish(ptr any, enc object.ObjectEncoding) {
 		Encoding: enc,
 		Ptr:      ptr,
 	})
+	v.unpublished = false
 }
 
 func newSetView(ctx *Context, key string, obj *object.Robj) (*setView, []byte) {
@@ -180,8 +206,7 @@ func newSetView(ctx *Context, key string, obj *object.Robj) (*setView, []byte) {
 		for m := range p {
 			s.Add(m)
 		}
-		v := &setView{ctx: ctx, key: key, obj: obj, s: s}
-		v.publish(s, object.OBJ_ENCODING_HT)
+		v := &setView{ctx: ctx, key: key, obj: obj, s: s, unpublished: true}
 		return v, nil
 	default:
 		return nil, Error("internal set type error")

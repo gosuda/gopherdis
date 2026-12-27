@@ -18,11 +18,12 @@ import (
 // never converts back, because a hash that was once large is likely to be
 // large again.
 type hashView struct {
-	ctx *Context
-	key string
-	obj *object.Robj
-	lp  *listpack.Listpack
-	d   *dict.Dict
+	ctx         *Context
+	key         string
+	obj         *object.Robj
+	lp          *listpack.Listpack
+	d           *dict.Dict
+	unpublished bool
 }
 
 func (h *hashView) Len() int {
@@ -79,26 +80,43 @@ func (h *hashView) Set(field string, val []byte) bool {
 		h.promote()
 	}
 	if h.d != nil {
-		return h.d.Set(field, val)
+		isNew := h.d.Set(field, val)
+		if h.unpublished {
+			h.publish(h.d, object.OBJ_ENCODING_HT)
+		}
+		return isNew
 	}
 	if i := h.lp.Find([]byte(field), 0, 2); i >= 0 {
+		if bytes.Equal(h.lp.Get(i+1), val) {
+			return false
+		}
+		h.lp = h.lp.Clone()
 		h.lp.ReplaceAt(i+1, val)
+		h.publish(h.lp, object.OBJ_ENCODING_LISTPACK)
 		return false
 	}
+	h.lp = h.lp.Clone()
 	h.lp.Append([]byte(field))
 	h.lp.Append(val)
+	h.publish(h.lp, object.OBJ_ENCODING_LISTPACK)
 	return true
 }
 
 func (h *hashView) Del(field string) bool {
 	if h.d != nil {
-		return h.d.Del(field)
+		deleted := h.d.Del(field)
+		if deleted && h.unpublished {
+			h.publish(h.d, object.OBJ_ENCODING_HT)
+		}
+		return deleted
 	}
 	i := h.lp.Find([]byte(field), 0, 2)
 	if i < 0 {
 		return false
 	}
+	h.lp = h.lp.Clone()
 	h.lp.DeleteRange(i, 2)
+	h.publish(h.lp, object.OBJ_ENCODING_LISTPACK)
 	return true
 }
 
@@ -129,14 +147,16 @@ func (h *hashView) promote() {
 	})
 	h.d = d
 	h.lp = nil
-	h.obj.Encoding = object.OBJ_ENCODING_HT
 	h.publish(d, object.OBJ_ENCODING_HT)
 }
 
 func (h *hashView) publish(ptr any, enc object.ObjectEncoding) {
 	if h.ctx == nil || h.ctx.DB == nil {
-		h.obj.Ptr = ptr
-		h.obj.Encoding = enc
+		if h.obj != nil {
+			h.obj.Ptr = ptr
+			h.obj.Encoding = enc
+		}
+		h.unpublished = false
 		return
 	}
 	_ = h.ctx.DB.SetKeepTTL(h.key, &object.Robj{
@@ -144,6 +164,7 @@ func (h *hashView) publish(ptr any, enc object.ObjectEncoding) {
 		Encoding: enc,
 		Ptr:      ptr,
 	})
+	h.unpublished = false
 }
 
 // newHashView wraps whatever representation the object currently holds.
@@ -159,8 +180,7 @@ func newHashView(ctx *Context, key string, obj *object.Robj) (*hashView, []byte)
 		for f, val := range v {
 			d.Set(f, val)
 		}
-		h := &hashView{ctx: ctx, key: key, obj: obj, d: d}
-		h.publish(d, object.OBJ_ENCODING_HT)
+		h := &hashView{ctx: ctx, key: key, obj: obj, d: d, unpublished: true}
 		return h, nil
 	default:
 		return nil, Error("internal hash type error")

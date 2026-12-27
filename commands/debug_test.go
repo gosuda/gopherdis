@@ -14,7 +14,8 @@ func TestDebugAndMemoryCommands(t *testing.T) {
 		DB: database,
 	}
 
-	database.Set("test_key", object.CreateStringObject("hello_world"))
+	testObj := object.CreateStringObject("hello_world")
+	database.Set("test_key", testObj)
 
 	// 1. MEMORY USAGE
 	res := DefaultTable.Execute(ctx, [][]byte{[]byte("MEMORY"), []byte("USAGE"), []byte("test_key")})
@@ -37,6 +38,12 @@ func TestDebugAndMemoryCommands(t *testing.T) {
 	if !strings.Contains(string(res), "Hi Sam") {
 		t.Fatalf("expected doctor report from MEMORY DOCTOR, got %q", res)
 	}
+	if !strings.Contains(string(res), "gopherdis") {
+		t.Fatalf("expected gopherdis branding in MEMORY DOCTOR report, got %q", res)
+	}
+	if strings.Contains(string(res), "Nedis") {
+		t.Fatalf("expected no Nedis branding in MEMORY DOCTOR report, got %q", res)
+	}
 
 	// 3. LATENCY DOCTOR & GRAPH
 	res = DefaultTable.Execute(ctx, [][]byte{[]byte("LATENCY"), []byte("DOCTOR")})
@@ -45,14 +52,23 @@ func TestDebugAndMemoryCommands(t *testing.T) {
 	}
 
 	res = DefaultTable.Execute(ctx, [][]byte{[]byte("LATENCY"), []byte("GRAPH"), []byte("command")})
-	if !strings.Contains(string(res), "Nedis Latency Graph") {
+	if !strings.Contains(string(res), "gopherdis Latency Graph") {
 		t.Fatalf("expected latency graph, got %q", res)
+	}
+	if strings.Contains(string(res), "Nedis") {
+		t.Fatalf("expected no Nedis branding in latency graph, got %q", res)
 	}
 
 	// 4. DEBUG OBJECT & DIGEST
 	res = DefaultTable.Execute(ctx, [][]byte{[]byte("DEBUG"), []byte("OBJECT"), []byte("test_key")})
 	if !strings.HasPrefix(string(res), "+Value at:") {
 		t.Fatalf("expected debug object string, got %q", res)
+	}
+	if !strings.Contains(string(res), "encoding:"+testObj.EncodingName()) {
+		t.Fatalf("expected encoding:%s in debug object output, got %q", testObj.EncodingName(), res)
+	}
+	if strings.Contains(string(res), "encoding:string") {
+		t.Fatalf("expected encoding name not type name in debug object output, got %q", res)
 	}
 
 	res = DefaultTable.Execute(ctx, [][]byte{[]byte("DEBUG"), []byte("DIGEST")})

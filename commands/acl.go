@@ -77,7 +77,13 @@ func aclCommand(ctx *Context, argv [][]byte) []byte {
 			if u.Enabled {
 				status = "on"
 			}
-			line := fmt.Sprintf("user %s %s ~* &* +@all", u.Name, status)
+			keyPart, channelPart, commandPart := u.RuleSummary()
+			line := fmt.Sprintf("user %s %s", u.Name, status)
+			for _, part := range []string{keyPart, channelPart, commandPart} {
+				if part != "" {
+					line += " " + part
+				}
+			}
 			replies[i] = BulkString([]byte(line))
 		}
 		return Array(replies)
@@ -112,17 +118,19 @@ func aclCommand(ctx *Context, argv [][]byte) []byte {
 			status = "on"
 		}
 
+		keyPart, channelPart, commandPart := user.RuleSummary()
+
 		return Array([][]byte{
 			BulkString([]byte("flags")),
 			Array([][]byte{BulkString([]byte(status))}),
 			BulkString([]byte("passwords")),
 			Array(nil),
 			BulkString([]byte("commands")),
-			BulkString([]byte("+@all")),
+			BulkString([]byte(commandPart)),
 			BulkString([]byte("keys")),
-			BulkString([]byte("~*")),
+			BulkString([]byte(keyPart)),
 			BulkString([]byte("channels")),
-			BulkString([]byte("&*")),
+			BulkString([]byte(channelPart)),
 		})
 
 	case "DELUSER":

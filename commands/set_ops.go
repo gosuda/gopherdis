@@ -205,20 +205,8 @@ func sintercardCommand(ctx *Context, argv [][]byte) []byte {
 func smoveCommand(ctx *Context, argv [][]byte) []byte {
 	src, dst, member := string(argv[1]), string(argv[2]), string(argv[3])
 
-	first, second := src, dst
-	if first > second {
-		first, second = second, first
-	}
-	ctx.DB.LockKey(first)
-	if second != first {
-		ctx.DB.LockKey(second)
-	}
-	defer func() {
-		if second != first {
-			ctx.DB.UnlockKey(second)
-		}
-		ctx.DB.UnlockKey(first)
-	}()
+	unlock := ctx.DB.LockKeys(src, dst)
+	defer unlock()
 
 	srcSet, errReply := getSetView(ctx, src)
 	if errReply != nil {
@@ -226,7 +214,8 @@ func smoveCommand(ctx *Context, argv [][]byte) []byte {
 	}
 	// The destination's type is checked before the member lookup: a wrong type
 	// is an error even when the move would have been a no-op anyway.
-	if dstObj, ok := ctx.DB.Get(dst); ok && dstObj != nil && dstObj.Type != object.OBJ_SET {
+	dstObj, dstExists := ctx.DB.Get(dst)
+	if dstExists && dstObj != nil && dstObj.Type != object.OBJ_SET {
 		return Error("WRONGTYPE Operation against a key holding the wrong kind of value")
 	}
 	if srcSet == nil || !srcSet.Contains(member) {
@@ -241,7 +230,10 @@ func smoveCommand(ctx *Context, argv [][]byte) []byte {
 	if errReply != nil {
 		return errReply
 	}
-	dstSet.Add(member)
+	added := dstSet.Add(member)
+	if added > 0 && dstExists {
+		ctx.DB.Touch(dst)
+	}
 	return Integer(1)
 }
 
