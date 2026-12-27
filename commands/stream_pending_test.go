@@ -40,6 +40,41 @@ func seedPendingStream(t *testing.T, ctx *Context, key string, n int) []string {
 	return ids
 }
 
+func TestCopyStreamPreservesHistoryAndPendingOwnership(t *testing.T) {
+	ctx := &Context{DB: db.NewShardedDB()}
+	ids := seedPendingStream(t, ctx, "source", 3)
+
+	if res := runStreamPendingCmd(ctx, "XDEL", "source", ids[2]); res != ":1\r\n" {
+		t.Fatalf("XDEL source %s = %q, want :1", ids[2], res)
+	}
+
+	info := runStreamPendingCmd(ctx, "XINFO", "STREAM", "source", "FULL")
+	if !strings.Contains(info, ids[2]) {
+		t.Fatalf("XINFO STREAM source FULL = %q, want containing deleted high-water %s", info, ids[2])
+	}
+
+	if res := runStreamPendingCmd(ctx, "COPY", "source", "copy"); res != ":1\r\n" {
+		t.Fatalf("COPY source copy = %q, want :1", res)
+	}
+	if copied := runStreamPendingCmd(ctx, "XINFO", "STREAM", "copy", "FULL"); copied != info {
+		t.Fatalf("XINFO STREAM copy FULL = %q, want exactly pre-copy source info %q", copied, info)
+	}
+
+	if res := runStreamPendingCmd(ctx, "XACK", "copy", "g", ids[0]); res != ":1\r\n" {
+		t.Fatalf("XACK copy g %s = %q, want :1", ids[0], res)
+	}
+	if res := runStreamPendingCmd(ctx, "XACK", "source", "g", ids[0]); res != ":1\r\n" {
+		t.Fatalf("XACK source g %s = %q, want :1", ids[0], res)
+	}
+
+	if res := runStreamPendingCmd(ctx, "DEL", "source"); res != ":1\r\n" {
+		t.Fatalf("DEL source = %q, want :1", res)
+	}
+	if res := runStreamPendingCmd(ctx, "XACK", "copy", "g", ids[2]); res != ":1\r\n" {
+		t.Fatalf("XACK copy g %s = %q, want :1", ids[2], res)
+	}
+}
+
 func TestXAUTOCLAIMTransfersPendingExactReply(t *testing.T) {
 	ctx := &Context{DB: db.NewShardedDB()}
 	seedPendingStream(t, ctx, "s", 2)
