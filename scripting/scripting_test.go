@@ -118,3 +118,94 @@ func TestEngine_ConcurrentMultiVM(t *testing.T) {
 	}
 	wg.Wait()
 }
+
+func TestEngine_Sandbox(t *testing.T) {
+	eng := NewEngine()
+	defer eng.Close()
+	exec := func(argv [][]byte) []byte { return []byte("+OK\r\n") }
+
+	blocked := []string{"os", "io", "package", "debug", "dofile", "loadfile", "require"}
+	for _, sym := range blocked {
+		res, err := eng.Eval("return "+sym, nil, nil, exec)
+		if err != nil {
+			t.Fatalf("checking %s returned unexpected error: %v", sym, err)
+		}
+		if string(res) != "$-1\r\n" {
+			t.Fatalf("expected %s to be nil ($-1), got %q", sym, res)
+		}
+	}
+
+	if _, err := eng.Eval(`return os.execute("echo pwned")`, nil, nil, exec); err == nil {
+		t.Fatal("expected os.execute to fail in sandbox")
+	}
+	if _, err := eng.Eval(`return io.open("/etc/passwd", "r")`, nil, nil, exec); err == nil {
+		t.Fatal("expected io.open to fail in sandbox")
+	}
+
+	// Verify safe standard libraries remain usable.
+	res, err := eng.Eval(`
+		local t = {3, 1, 2}
+		table.sort(t)
+		return string.upper("ok") .. ":" .. tostring(math.floor(3.9)) .. ":" .. table.concat(t, ",")
+	`, nil, nil, exec)
+	if err != nil {
+		t.Fatalf("safe stdlib script failed: %v", err)
+	}
+	if string(res) != "$10\r\nOK:3:1,2,3\r\n" {
+		t.Fatalf("unexpected safe stdlib result: %q", res)
+	}
+}
+
+func TestEngine_CallVsPCallErrorSemantics(t *testing.T) {
+	eng := NewEngine()
+	defer eng.Close()
+
+	afterCalled := false
+	exec := func(argv [][]byte) []byte {
+		cmd := strings.ToUpper(string(argv[0]))
+		switch cmd {
+		case "LPUSH":
+			return []byte("-WRONGTYPE Operation against a key holding the wrong kind of value\r\n")
+		case "SET":
+			afterCalled = true
+			return []byte("+OK\r\n")
+		default:
+			return []byte("+OK\r\n")
+		}
+	}
+
+	// redis.call must raise a Lua error and abort the script before SET runs.
+	_, err := eng.Eval(`
+		redis.call("LPUSH", "strkey", "a")
+		redis.call("SET", "after", "1")
+		return "ok"
+	`, nil, nil, exec)
+	if err == nil {
+		t.Fatal("expected redis.call to abort script with an error")
+	}
+	if !strings.Contains(err.Error(), "WRONGTYPE") {
+		t.Fatalf("expected WRONGTYPE in error, got %q", err.Error())
+	}
+	if strings.ContainsAny(err.Error(), "\r\n") {
+		t.Fatalf("error must be single-line for RESP safety, got %q", err.Error())
+	}
+	if afterCalled {
+		t.Fatal("script continued executing after redis.call error")
+	}
+
+	// redis.pcall must catch the error as {err = "..."} and let the script continue.
+	res, err := eng.Eval(`
+		local r = redis.pcall("LPUSH", "strkey", "a")
+		redis.call("SET", "after", "1")
+		return r.err
+	`, nil, nil, exec)
+	if err != nil {
+		t.Fatalf("expected redis.pcall not to raise error, got: %v", err)
+	}
+	if !afterCalled {
+		t.Fatal("expected script to continue after redis.pcall")
+	}
+	if !strings.Contains(string(res), "WRONGTYPE") {
+		t.Fatalf("expected WRONGTYPE in pcall result, got %q", res)
+	}
+}

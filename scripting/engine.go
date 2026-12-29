@@ -180,10 +180,28 @@ func (v *vm) function(hash string, proto *lua.FunctionProto) (*lua.LFunction, er
 
 func (e *Engine) createVM() *vm {
 	L := lua.NewState(lua.Options{
-		SkipOpenLibs: false,
+		SkipOpenLibs: true,
 	})
-	// NOTE: the GC is deliberately left running. Disabling it here made every
-	// pooled VM accumulate garbage for the lifetime of the process.
+	// Open only safe standard libraries; omit os, io, package, debug, channel, coroutine.
+	for _, lib := range []struct {
+		name string
+		fn   lua.LGFunction
+	}{
+		{lua.BaseLibName, lua.OpenBase},
+		{lua.TabLibName, lua.OpenTable},
+		{lua.StringLibName, lua.OpenString},
+		{lua.MathLibName, lua.OpenMath},
+	} {
+		L.Push(L.NewFunction(lib.fn))
+		L.Push(lua.LString(lib.name))
+		L.Call(1, 0)
+	}
+	// Strip base functions that can access the filesystem or load modules.
+	L.SetGlobal("dofile", lua.LNil)
+	L.SetGlobal("loadfile", lua.LNil)
+	L.SetGlobal("require", lua.LNil)
+	L.SetGlobal("module", lua.LNil)
+
 	// NOTE: the GC is deliberately left running. Disabling it here made every
 	// pooled VM accumulate garbage for the lifetime of the process.
 
@@ -216,6 +234,10 @@ func (e *Engine) createVM() *vm {
 			}
 		}
 		replyBytes := exec(cmdArgv)
+		if len(replyBytes) > 0 && replyBytes[0] == '-' {
+			l.RaiseError("%s", string(bytesTrimCRLF(replyBytes[1:])))
+			return 0
+		}
 		luaVal := RESPToLua(l, bytesTrimCRLF(replyBytes))
 		l.Push(luaVal)
 		return 1
@@ -344,11 +366,11 @@ func (e *Engine) CompileOrGet(script string) (*lua.FunctionProto, string, error)
 
 	chunk, err := parse.Parse(strings.NewReader(wrapScript(script)), "<eval>")
 	if err != nil {
-		return nil, hash, fmt.Errorf("ERR Error compiling script: %v", err)
+		return nil, hash, fmt.Errorf("ERR Error compiling script: %s", formatLuaError(err))
 	}
 	compiled, err := lua.Compile(chunk, "<eval>")
 	if err != nil {
-		return nil, hash, fmt.Errorf("ERR Error compiling script: %v", err)
+		return nil, hash, fmt.Errorf("ERR Error compiling script: %s", formatLuaError(err))
 	}
 
 	e.mu.Lock()
@@ -446,7 +468,7 @@ func (e *Engine) evalProto(hash string, proto *lua.FunctionProto, keys []string,
 	fn, err := v.function(hash, proto)
 	if err != nil {
 		e.putVM(v)
-		return nil, fmt.Errorf("ERR Error compiling script: %v", err)
+		return nil, fmt.Errorf("ERR Error compiling script: %s", formatLuaError(err))
 	}
 
 	v.ud.Value = exec
@@ -475,7 +497,7 @@ func (e *Engine) evalProto(hash string, proto *lua.FunctionProto, keys []string,
 		if v.ctx.Err() != nil {
 			return nil, ErrScriptTimeout
 		}
-		return nil, fmt.Errorf("ERR Error running script: %v", err)
+		return nil, fmt.Errorf("ERR Error running script: %s", formatLuaError(err))
 	}
 
 	retVal := L.Get(-1)
@@ -494,6 +516,18 @@ func setupTable(L *lua.LState, name string, n int) *lua.LTable {
 	tb := L.NewTable()
 	L.SetGlobal(name, tb)
 	return tb
+}
+
+func formatLuaError(err error) string {
+	var apiErr *lua.ApiError
+	msg := err.Error()
+	if errors.As(err, &apiErr) && apiErr.Object != nil {
+		msg = apiErr.Object.String()
+	}
+	msg = strings.ReplaceAll(msg, "\r\n", " ")
+	msg = strings.ReplaceAll(msg, "\r", " ")
+	msg = strings.ReplaceAll(msg, "\n", " ")
+	return msg
 }
 
 func bytesTrimCRLF(b []byte) []byte {

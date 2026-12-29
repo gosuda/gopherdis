@@ -103,6 +103,9 @@ func evalCommand(ctx *Context, argv [][]byte) []byte {
 	}
 
 	res, err := eng.Eval(script, keys, args, exec)
+	// Inner commands already propagated their write effects via DefaultTable.Execute.
+	// Suppress outer EVAL propagation so writes are not duplicated in AOF/replication.
+	ctx.Propagate(nil)
 	if err != nil {
 		return Error(err.Error())
 	}
@@ -145,6 +148,9 @@ func evalshaCommand(ctx *Context, argv [][]byte) []byte {
 	}
 
 	res, err := eng.EvalSHA(hash, keys, args, exec)
+	// Inner commands already propagated their write effects via DefaultTable.Execute.
+	// Suppress outer EVALSHA propagation so writes are not duplicated in AOF/replication.
+	ctx.Propagate(nil)
 	if err != nil {
 		if errors.Is(err, scripting.ErrNoSuchScript) {
 			return []byte("-NOSCRIPT No matching script. Please use EVAL.\r\n")
