@@ -20,10 +20,22 @@ func main() {
 	appendOnly := flag.Bool("appendonly", false, "Persist writes to an append-only file")
 	appendFile := flag.String("appendfilename", "appendonly.aof", "Append-only file path")
 	appendFsync := flag.String("appendfsync", "everysec", "AOF fsync policy: always, everysec or no")
+	rdbEnabled := flag.Bool("rdb", false, "Load existing RDB snapshot on startup and configure RDB file path")
+	rdbFile := flag.String("rdbfilename", "dump.rdb", "RDB snapshot file path")
 	flag.Parse()
 
 	addr := fmt.Sprintf("%s:%d", *host, *port)
 	srv := server.NewServer()
+
+	// Load RDB before AOF when both are enabled so AOF replays newer writes on
+	// top of the RDB snapshot. Keeping -rdb opt-in ensures runs without -rdb are
+	// unaffected by stray dump.rdb files in the working directory.
+	if *rdbEnabled {
+		if err := srv.EnableRDB(*rdbFile); err != nil {
+			log.Fatalf("Gopherdis failed to start: %v", err)
+		}
+		log.Printf("RDB enabled: %s, %d keys loaded\n", *rdbFile, srv.DB.Len())
+	}
 
 	if *appendOnly {
 		var policy aof.FsyncPolicy

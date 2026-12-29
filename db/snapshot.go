@@ -13,26 +13,23 @@ type DBEntry struct {
 	ExpireAt int64 // Expiration timestamp in Unix milliseconds (0 = no expiry)
 }
 
-// ForEachShardSnapshot iterates through all database shards one by one.
-// For each shard, it acquires RLock, creates a fast shallow-copy snapshot of active
-// (non-expired) entries, releases RLock immediately (minimizing lock hold time),
-// and then executes the callback function outside the lock.
-func (db *ShardedDB) ForEachShardSnapshot(fn func(entries []DBEntry) error) error {
+// captureShardSnapshots captures shallow copies of all active (non-expired)
+// entries across all shards at a single point in time by acquiring RLock on
+// every shard in strict ascending index order (0..NumShards-1) and releasing
+// them in reverse order.
+func (db *ShardedDB) captureShardSnapshots() [NumShards][]DBEntry {
 	now := time.Now().UnixMilli()
+	var snapshots [NumShards][]DBEntry
 
 	for i := 0; i < NumShards; i++ {
+		db.shards[i].RLock()
+	}
+	for i := 0; i < NumShards; i++ {
 		s := &db.shards[i]
-
-		// 1. Acquire RLock for minimum duration
-		s.RLock()
-		count := len(s.entries)
-		if count == 0 {
-			s.RUnlock()
+		if len(s.entries) == 0 {
 			continue
 		}
-
-		// Fast shallow-copy of key pointers and expiration timestamps
-		entries := make([]DBEntry, 0, count)
+		entries := make([]DBEntry, 0, len(s.entries))
 		for k, v := range s.entries {
 			if s.isExpired(k, now) {
 				continue
@@ -43,15 +40,57 @@ func (db *ShardedDB) ForEachShardSnapshot(fn func(entries []DBEntry) error) erro
 				ExpireAt: s.expires[k],
 			})
 		}
-		s.RUnlock() // 2. Release RLock immediately
-
-		// 3. Process entries outside the lock (disk I/O, serialization, etc.)
 		if len(entries) > 0 {
-			if err := fn(entries); err != nil {
+			snapshots[i] = entries
+		}
+	}
+	for i := NumShards - 1; i >= 0; i-- {
+		db.shards[i].RUnlock()
+	}
+
+	return snapshots
+}
+
+// ForEachShardSnapshot captures a point-in-time shallow-copy snapshot of all
+// active (non-expired) entries across all 64 shards simultaneously, releases
+// all shard locks, and then invokes fn for each non-empty shard outside any
+// lock so disk I/O or serialization never blocks writers.
+//
+// This method does not acquire txMu and is safe to call when the caller already
+// holds BeginOp or BeginTx (such as SAVE, DEBUG RELOAD, AOF rewrite, and
+// replication full resync). Callers that do not hold BeginOp/BeginTx and need
+// isolation from concurrent multi-key transactions (BeginTx) should call
+// ForEachShardSnapshotTx instead.
+func (db *ShardedDB) ForEachShardSnapshot(fn func(entries []DBEntry) error) error {
+	snapshots := db.captureShardSnapshots()
+	for i := 0; i < NumShards; i++ {
+		if len(snapshots[i]) > 0 {
+			if err := fn(snapshots[i]); err != nil {
 				return err
 			}
 		}
 	}
+	return nil
+}
 
+// ForEachShardSnapshotTx captures a transaction-consistent point-in-time
+// shallow-copy snapshot of all 64 shards under BeginTx() (respecting the
+// txMu -> shard lock hierarchy), releases all locks before returning to
+// callbacks, and then invokes fn for each non-empty shard completely outside
+// any lock so disk I/O never blocks writers.
+//
+// Callers must NOT already hold BeginOp or BeginTx when calling this method.
+func (db *ShardedDB) ForEachShardSnapshotTx(fn func(entries []DBEntry) error) error {
+	db.BeginTx()
+	snapshots := db.captureShardSnapshots()
+	db.EndTx()
+
+	for i := 0; i < NumShards; i++ {
+		if len(snapshots[i]) > 0 {
+			if err := fn(snapshots[i]); err != nil {
+				return err
+			}
+		}
+	}
 	return nil
 }

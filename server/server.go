@@ -87,6 +87,22 @@ func (s *Server) EnableAOF(path string, policy aof.FsyncPolicy) error {
 	return nil
 }
 
+// EnableRDB configures the RDB persistence manager at path and loads any existing
+// RDB snapshot into the database. If the file does not exist yet, Load is a
+// no-op and subsequent SAVE/BGSAVE commands will write to path.
+//
+// It must be called before Listen. Loading happens on the calling goroutine, so
+// the server does not start serving from an empty keyspace while the RDB file
+// is still loading.
+func (s *Server) EnableRDB(path string) error {
+	mgr := rdb.NewManager(path)
+	if err := mgr.Load(s.DB); err != nil {
+		return fmt.Errorf("load rdb %s: %w", path, err)
+	}
+	s.SetRDB(mgr)
+	return nil
+}
+
 // wireExpiryPropagation makes an expired key reach the AOF and any replicas as
 // an explicit DEL.
 //
@@ -119,8 +135,8 @@ func NewServer() *Server {
 		metrics:     commands.NewServerMetrics(),
 		// SAVE and BGSAVE write a snapshot on request, the way Redis does even
 		// with no save points configured. Nothing is loaded from it at startup
-		// and nothing is written on a timer; persistence that survives a
-		// restart is opt-in through EnableAOF.
+		// and nothing is written on a timer; startup loading is opt-in through
+		// EnableRDB and/or EnableAOF.
 		RDB:                 rdb.NewManager(defaultRDBFilename),
 		maxClients:          DefaultMaxClients,
 		partialFrameTimeout: DefaultPartialFrameTimeout,

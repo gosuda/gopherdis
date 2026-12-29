@@ -25,7 +25,13 @@ func NewManager(filePath string) *Manager {
 }
 
 // Save synchronously dumps all shards to the RDB file.
+// When invoked from the SAVE command, the command dispatcher already holds
+// BeginOp/BeginTx, so Save uses ForEachShardSnapshot to avoid re-locking txMu.
 func (m *Manager) Save(targetDB *db.ShardedDB) error {
+	return m.save(targetDB, false)
+}
+
+func (m *Manager) save(targetDB *db.ShardedDB, withTx bool) error {
 	m.bgsaveMu.Lock()
 	defer m.bgsaveMu.Unlock()
 
@@ -50,14 +56,19 @@ func (m *Manager) Save(targetDB *db.ShardedDB) error {
 	_ = enc.WriteSelectDB(0)
 
 	// 2. Dump all shard entries
-	err = targetDB.ForEachShardSnapshot(func(entries []db.DBEntry) error {
+	writeShard := func(entries []db.DBEntry) error {
 		for _, entry := range entries {
 			if err := enc.WriteEntry(entry); err != nil {
 				return err
 			}
 		}
 		return nil
-	})
+	}
+	if withTx {
+		err = targetDB.ForEachShardSnapshotTx(writeShard)
+	} else {
+		err = targetDB.ForEachShardSnapshot(writeShard)
+	}
 	if err != nil {
 		return err
 	}
@@ -86,7 +97,7 @@ func (m *Manager) BGSave(targetDB *db.ShardedDB, onComplete func(err error)) err
 
 	go func() {
 		defer atomic.StoreInt32(&m.isBgsaving, 0)
-		err := m.Save(targetDB)
+		err := m.save(targetDB, true)
 		if onComplete != nil {
 			onComplete(err)
 		}
