@@ -1,6 +1,7 @@
 package stream
 
 import (
+	"bytes"
 	"errors"
 	"sync"
 	"sync/atomic"
@@ -8,8 +9,12 @@ import (
 )
 
 var (
-	ErrGroupNotFound = errors.New("NOGROUP No such key or consumer group")
-	ErrGroupExists   = errors.New("BUSYGROUP Consumer Group name already exists")
+	ErrGroupNotFound       = errors.New("NOGROUP No such key or consumer group")
+	ErrGroupExists         = errors.New("BUSYGROUP Consumer Group name already exists")
+	ErrSetIDBelowHighWater = errors.New("ERR The ID specified in XSETID is less than the stream's last ID")
+	ErrInvalidEntriesAdded = errors.New("ERR entries-added is less than the stream length")
+	ErrInvalidMaxDeletedID = errors.New("ERR max-deleted-entry-id is less than the current max deleted entry ID")
+	ErrMaxDeletedBeyondID  = errors.New("ERR max-deleted-entry-id is greater than the last ID")
 )
 
 // WaitClient represents a blocked XREAD / XREADGROUP client connection.
@@ -20,17 +25,19 @@ type WaitClient struct {
 
 // Stream is a memory-efficient and high-throughput log-structured data structure.
 type Stream struct {
-	mu         sync.Mutex
-	head       *StreamChunk
-	tail       *StreamChunk
-	length     int64
-	firstID    StreamID
-	lastID     StreamID
-	fields     []string
-	fieldMap   map[string]uint16
-	cgroups    map[string]*ConsumerGroup
-	waiters    map[uint64]*WaitClient
-	nextWaitID uint64
+	mu           sync.Mutex
+	head         *StreamChunk
+	tail         *StreamChunk
+	length       int64
+	firstID      StreamID
+	lastID       StreamID
+	entriesAdded int64
+	maxDeletedID StreamID
+	fields       []string
+	fieldMap     map[string]uint16
+	cgroups      map[string]*ConsumerGroup
+	waiters      map[uint64]*WaitClient
+	nextWaitID   uint64
 }
 
 // NewStream creates an empty Stream instance.
@@ -56,6 +63,77 @@ func (s *Stream) LastID() StreamID {
 	return s.lastID
 }
 
+// EntriesAdded returns the total number of entries ever added to the stream.
+func (s *Stream) EntriesAdded() int64 {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.entriesAdded
+}
+
+// MaxDeletedID returns the highest ID of any entry deleted from the stream.
+func (s *Stream) MaxDeletedID() StreamID {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.maxDeletedID
+}
+
+// LastIDUpdate carries optional metadata to apply alongside a new last ID.
+type LastIDUpdate struct {
+	EntriesAdded    int64
+	HasEntriesAdded bool
+	MaxDeletedID    StreamID
+	HasMaxDeletedID bool
+}
+
+// SetLastID sets the stream's last ID and optionally applies entries-added
+// and max-deleted-entry-id metadata. It returns an error and makes no
+// change if any part of the update is invalid.
+func (s *Stream) SetLastID(id StreamID, update LastIDUpdate) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	floor := s.maxDeletedID
+	if lastLive, ok := s.lastLiveIDLocked(); ok && lastLive.Compare(floor) > 0 {
+		floor = lastLive
+	}
+	if id.Compare(floor) < 0 {
+		return ErrSetIDBelowHighWater
+	}
+	if update.HasEntriesAdded && update.EntriesAdded < s.length {
+		return ErrInvalidEntriesAdded
+	}
+	hasMaxDeleted := update.HasMaxDeletedID && update.MaxDeletedID != ZeroID
+	if hasMaxDeleted && update.MaxDeletedID.Compare(s.maxDeletedID) < 0 {
+		return ErrInvalidMaxDeletedID
+	}
+	if hasMaxDeleted && update.MaxDeletedID.Compare(id) > 0 {
+		return ErrMaxDeletedBeyondID
+	}
+	s.lastID = id
+	if update.HasEntriesAdded {
+		s.entriesAdded = update.EntriesAdded
+	}
+	if hasMaxDeleted {
+		s.maxDeletedID = update.MaxDeletedID
+	}
+	return nil
+}
+
+// lastLiveIDLocked returns the highest live (non-deleted) entry ID in the stream.
+// The caller must hold s.mu.
+func (s *Stream) lastLiveIDLocked() (StreamID, bool) {
+	for chunk := s.tail; chunk != nil; chunk = chunk.prev {
+		if chunk.deletedCount == len(chunk.entries) {
+			continue
+		}
+		for i := len(chunk.entries) - 1; i >= 0; i-- {
+			if !chunk.entries[i].Deleted {
+				return chunk.entries[i].ID, true
+			}
+		}
+	}
+	return ZeroID, false
+}
+
 // FirstID returns the lowest ID in the stream.
 func (s *Stream) FirstID() StreamID {
 	s.mu.Lock()
@@ -79,7 +157,7 @@ func (s *Stream) Add(id StreamID, fieldNames []string, fieldVals [][]byte, maxLe
 	defer s.mu.Unlock()
 
 	// 1. Verify monotonic ID increment
-	if s.length > 0 && id.Compare(s.lastID) <= 0 {
+	if id.Compare(s.lastID) <= 0 {
 		return ZeroID, ErrInvalidStreamID
 	}
 
@@ -120,6 +198,7 @@ func (s *Stream) Add(id StreamID, fieldNames []string, fieldVals [][]byte, maxLe
 
 	s.lastID = id
 	s.length++
+	s.entriesAdded++
 
 	// 4. Optional MaxLen Trim
 	if maxLen > 0 && s.length > maxLen {
@@ -140,7 +219,7 @@ func (s *Stream) AddRaw(id StreamID, pairs [][]byte, maxLen int64, approx bool) 
 	defer s.mu.Unlock()
 
 	// 1. Verify monotonic ID increment
-	if s.length > 0 && id.Compare(s.lastID) <= 0 {
+	if id.Compare(s.lastID) <= 0 {
 		return ZeroID, ErrInvalidStreamID
 	}
 
@@ -184,6 +263,7 @@ func (s *Stream) AddRaw(id StreamID, pairs [][]byte, maxLen int64, approx bool) 
 
 	s.lastID = id
 	s.length++
+	s.entriesAdded++
 
 	if maxLen > 0 && s.length > maxLen {
 		s.trimInternal(maxLen, approx)
@@ -205,6 +285,11 @@ func (s *Stream) trimInternal(maxLen int64, approx bool) int64 {
 			// Fast Drop entire head chunk (O(1) segment pruning)
 			deleted += activeInHead
 			s.length -= activeInHead
+			if len(s.head.entries) > 0 {
+				if lastID := s.head.entries[len(s.head.entries)-1].ID; lastID.Compare(s.maxDeletedID) > 0 {
+					s.maxDeletedID = lastID
+				}
+			}
 			nextHead := s.head.next
 			s.head.Release()
 			s.head = nextHead
@@ -221,6 +306,9 @@ func (s *Stream) trimInternal(maxLen int64, approx bool) int64 {
 					s.head.deletedCount++
 					deleted++
 					s.length--
+					if s.head.entries[i].ID.Compare(s.maxDeletedID) > 0 {
+						s.maxDeletedID = s.head.entries[i].ID
+					}
 					if s.length <= maxLen {
 						break
 					}
@@ -321,7 +409,7 @@ func (s *Stream) unpackEntry(rec EntryRecord) StreamEntry {
 		if int(fID) < len(s.fields) {
 			fieldNames[i] = s.fields[fID]
 		}
-		fieldVals[i] = rec.Values[i]
+		fieldVals[i] = bytes.Clone(rec.Values[i])
 	}
 
 	return StreamEntry{
@@ -350,6 +438,9 @@ func (s *Stream) Delete(ids []StreamID) int64 {
 					chunk.deletedCount++
 					deleted++
 					s.length--
+					if chunk.entries[i].ID.Compare(s.maxDeletedID) > 0 {
+						s.maxDeletedID = chunk.entries[i].ID
+					}
 				}
 			}
 		}

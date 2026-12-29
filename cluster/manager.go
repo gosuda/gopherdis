@@ -51,6 +51,12 @@ func (cm *ClusterManager) SetClusterEnabled(enabled bool) {
 	cm.ClusterEnabled = enabled
 }
 
+func (cm *ClusterManager) Enabled() bool {
+	cm.mu.RLock()
+	defer cm.mu.RUnlock()
+	return cm.ClusterEnabled
+}
+
 // CurrentEpoch returns the current monotonic fencing epoch.
 func (cm *ClusterManager) CurrentEpoch() uint64 {
 	return cm.epoch.Load()

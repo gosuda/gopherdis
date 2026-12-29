@@ -2,7 +2,6 @@ package commands
 
 import (
 	"bytes"
-	"encoding/binary"
 	"strconv"
 	"strings"
 	"time"
@@ -19,14 +18,6 @@ func init() {
 	reg("restore", restoreCommand, -4, FlagWrite)
 }
 
-// dumpFooterLen is the trailing 2 byte format version plus 8 byte CRC64 that
-// every serialized value carries, matching the shape of Redis' footer.
-const dumpFooterLen = 10
-
-// dumpVersion identifies the payload layout. RESTORE refuses anything else, so
-// a payload from a future format cannot be silently misread.
-const dumpVersion uint16 = 1
-
 // dumpCommand serializes a value into a self describing, checksummed blob.
 //
 // The payload is the same entry encoding the RDB writer produces, so DUMP and
@@ -39,27 +30,11 @@ func dumpCommand(ctx *Context, argv [][]byte) []byte {
 		return NullBulkString()
 	}
 
-	// The payload is a self contained mini RDB: header, the single entry, then
-	// the RDB footer. RESTORE replays it through the ordinary decoder, so DUMP
-	// and the snapshot format cannot drift apart.
-	var body bytes.Buffer
-	enc := rdb.NewEncoder(&body)
-	if err := enc.WriteHeader(); err != nil {
+	payload, err := rdb.SerializeDumpPayload(db.DBEntry{Key: key, Val: obj, ExpireAt: expireAt})
+	if err != nil {
 		return Error("failed to serialize value")
 	}
-	if err := enc.WriteEntry(db.DBEntry{Key: key, Val: obj, ExpireAt: expireAt}); err != nil {
-		return Error("failed to serialize value")
-	}
-	if err := enc.WriteFooter(); err != nil {
-		return Error("failed to serialize value")
-	}
-
-	payload := body.Bytes()
-	out := make([]byte, 0, len(payload)+dumpFooterLen)
-	out = append(out, payload...)
-	out = binary.LittleEndian.AppendUint16(out, dumpVersion)
-	out = binary.LittleEndian.AppendUint64(out, rdb.CRC64(0, out))
-	return BulkString(out)
+	return BulkString(payload)
 }
 
 func restoreCommand(ctx *Context, argv [][]byte) []byte {
@@ -93,14 +68,8 @@ func restoreCommand(ctx *Context, argv [][]byte) []byte {
 		}
 	}
 
-	if len(payload) < dumpFooterLen {
-		return Error("DUMP payload version or checksum are wrong")
-	}
-	body := payload[:len(payload)-dumpFooterLen]
-	verOff := len(payload) - dumpFooterLen
-	version := binary.LittleEndian.Uint16(payload[verOff : verOff+2])
-	want := binary.LittleEndian.Uint64(payload[verOff+2:])
-	if version != dumpVersion || rdb.CRC64(0, payload[:verOff+2]) != want {
+	body, ok := rdb.SplitDumpPayload(payload)
+	if !ok {
 		return Error("DUMP payload version or checksum are wrong")
 	}
 

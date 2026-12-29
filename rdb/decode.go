@@ -23,8 +23,9 @@ var (
 
 // Decoder decodes standard Redis RDB binary streams into memory.
 type Decoder struct {
-	r   io.Reader
-	crc uint64
+	r      io.Reader
+	crc    uint64
+	legacy uint64
 }
 
 // NewDecoder creates a new RDB decoder reading from r.
@@ -37,6 +38,7 @@ func (dec *Decoder) readFull(buf []byte) error {
 		return err
 	}
 	dec.crc = CRC64(dec.crc, buf)
+	dec.legacy = updateCRC(dec.legacy, legacyCRC, buf)
 	return nil
 }
 
@@ -166,7 +168,7 @@ func (dec *Decoder) ReadString() ([]byte, error) {
 
 // Load reads the RDB stream and populates targetDB.
 func (dec *Decoder) Load(targetDB *db.ShardedDB) error {
-	_, err := dec.ReadHeader()
+	version, err := dec.ReadHeader()
 	if err != nil {
 		return err
 	}
@@ -177,7 +179,7 @@ func (dec *Decoder) Load(targetDB *db.ShardedDB) error {
 		b, err := dec.readByte()
 		if err != nil {
 			if errors.Is(err, io.EOF) {
-				break
+				return io.ErrUnexpectedEOF
 			}
 			return err
 		}
@@ -215,16 +217,18 @@ func (dec *Decoder) Load(targetDB *db.ShardedDB) error {
 			continue
 
 		case OpcodeEOF:
-			// Read 8 bytes checksum
-			var expectedCRCBuf [8]byte
-			if _, err := io.ReadFull(dec.r, expectedCRCBuf[:]); err != nil {
+			if version < 5 {
 				return nil
 			}
-			expectedCRC := binary.LittleEndian.Uint64(expectedCRCBuf[:])
-			if expectedCRC != 0 && expectedCRC != dec.crc {
-				return ErrChecksumMismatch
+			var footer [8]byte
+			if _, err := io.ReadFull(dec.r, footer[:]); err != nil {
+				return fmt.Errorf("rdb: read checksum: %w", err)
 			}
-			return nil
+			want := binary.LittleEndian.Uint64(footer[:])
+			if want == 0 || want == dec.crc || (version == 9 && want == dec.legacy) {
+				return nil
+			}
+			return ErrChecksumMismatch
 		}
 
 		// It's a key-value object
@@ -327,6 +331,12 @@ func (dec *Decoder) Load(targetDB *db.ShardedDB) error {
 				return strconv.FormatFloat(f, 'f', -1, 64)
 			})
 
+		case TypeStreamListpacks, TypeStreamListpacks2:
+			robj, err = dec.readStreamObject(valType == TypeStreamListpacks2)
+			if err != nil {
+				return err
+			}
+
 		default:
 			// Skip unknown object value string
 			_, _ = dec.ReadString()
@@ -345,6 +355,4 @@ func (dec *Decoder) Load(targetDB *db.ShardedDB) error {
 
 		expireAt = 0
 	}
-
-	return nil
 }

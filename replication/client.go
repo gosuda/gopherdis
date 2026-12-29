@@ -26,6 +26,10 @@ type ServerTarget interface {
 // StartReplicationClient launches the replication background handshake and stream consumer.
 func (m *Manager) StartReplicationClient(ctx context.Context, masterHost string, masterPort int, myPort int, target ServerTarget) {
 	m.mu.Lock()
+	if m.closed {
+		m.mu.Unlock()
+		return
+	}
 	if m.cancelSync != nil {
 		m.cancelSync()
 	}
@@ -82,7 +86,20 @@ func (m *Manager) syncWithMaster(ctx context.Context, addr string, myPort int, t
 	}
 	defer conn.Close()
 
-	reader := bufio.NewReaderSize(conn, 64*1024)
+	counter := &countingReader{r: conn}
+	reader := bufio.NewReaderSize(counter, 64*1024)
+	consumed := func() int64 {
+		return counter.n - int64(reader.Buffered())
+	}
+	stop := make(chan struct{})
+	defer close(stop)
+	go func() {
+		select {
+		case <-ctx.Done():
+			conn.Close()
+		case <-stop:
+		}
+	}()
 
 	// 1. PING
 	if _, err := conn.Write([]byte("*1\r\n$4\r\nPING\r\n")); err != nil {
@@ -132,12 +149,15 @@ func (m *Manager) syncWithMaster(ctx context.Context, addr string, myPort int, t
 		return err
 	}
 
+	appliedOffset := reqOffset
+	snapshotOffset := reqOffset
 	trimmed := strings.TrimSpace(line)
 	if strings.HasPrefix(trimmed, "+FULLRESYNC") {
 		parts := strings.Split(trimmed, " ")
 		if len(parts) >= 3 {
 			newReplID := parts[1]
 			newOffset, _ := strconv.ParseInt(parts[2], 10, 64)
+			snapshotOffset = newOffset
 			m.SetMasterInfo(newReplID, newOffset)
 		}
 
@@ -164,14 +184,24 @@ func (m *Manager) syncWithMaster(ctx context.Context, addr string, myPort int, t
 		if err := dec.Load(localDB); err != nil {
 			return fmt.Errorf("rdb load failed during replication: %w", err)
 		}
+		appliedOffset = snapshotOffset
 	} else if strings.HasPrefix(trimmed, "+CONTINUE") {
 		// Partial resynchronization accepted
 	} else {
 		return fmt.Errorf("unexpected PSYNC reply: %q", trimmed)
 	}
 
+	baseline := consumed()
+	if appliedOffset >= 0 {
+		if err := writeReplicaACK(conn, appliedOffset); err != nil {
+			return err
+		}
+	}
+
 	// 5. Stream Live Commands from Master
-	arena := pure.NewPool(4096).Get()
+	arenaPool := pure.NewPool(4096)
+	arena := arenaPool.Get()
+	defer arenaPool.Put(arena)
 	for {
 		select {
 		case <-ctx.Done():
@@ -191,5 +221,57 @@ func (m *Manager) syncWithMaster(ctx context.Context, addr string, myPort int, t
 
 		// Execute master command directly on local DB without re-replicating
 		target.ExecuteReplicaCommand(argv)
+		delta := consumed() - baseline
+		if !isSelectPreamble(argv) && !isMasterPingOrGetAck(argv) {
+			appliedOffset += delta
+		}
+		baseline = consumed()
+		m.SetMasterInfo("", appliedOffset)
+		if appliedOffset >= 0 {
+			if err := writeReplicaACK(conn, appliedOffset); err != nil {
+				return err
+			}
+		}
 	}
+}
+
+// countingReader wraps a reader and counts the total number of bytes read.
+type countingReader struct {
+	r io.Reader
+	n int64
+}
+
+func (c *countingReader) Read(p []byte) (int, error) {
+	n, err := c.r.Read(p)
+	c.n += int64(n)
+	return n, err
+}
+
+// writeReplicaACK writes a REPLCONF ACK command with the given offset.
+func writeReplicaACK(conn net.Conn, offset int64) error {
+	s := strconv.FormatInt(offset, 10)
+	_, err := io.WriteString(conn, fmt.Sprintf("*3\r\n$8\r\nREPLCONF\r\n$3\r\nACK\r\n$%d\r\n%s\r\n", len(s), s))
+	return err
+}
+
+// isSelectPreamble reports whether argv is a SELECT 0 preamble command.
+func isSelectPreamble(argv [][]byte) bool {
+	if len(argv) != 2 {
+		return false
+	}
+	if !strings.EqualFold(string(argv[0]), "SELECT") {
+		return false
+	}
+	return string(argv[1]) == "0"
+}
+
+// isMasterPingOrGetAck reports whether argv is a master PING or REPLCONF GETACK command.
+func isMasterPingOrGetAck(argv [][]byte) bool {
+	if len(argv) == 1 {
+		return strings.EqualFold(string(argv[0]), "PING")
+	}
+	if len(argv) >= 2 {
+		return strings.EqualFold(string(argv[0]), "REPLCONF") && strings.EqualFold(string(argv[1]), "GETACK")
+	}
+	return false
 }

@@ -1,7 +1,11 @@
 package rdb
 
 import (
+	"bytes"
+	"encoding/binary"
+	"errors"
 	"fmt"
+	"hash/crc64"
 	"path/filepath"
 	"strconv"
 	"testing"
@@ -219,9 +223,37 @@ func TestRDB_BGSave(t *testing.T) {
 	}
 }
 
-func TestRDB_ChecksumValidation(t *testing.T) {
-	crc1 := CRC64(0, []byte("123456789"))
-	if crc1 == 0 {
-		t.Fatalf("CRC64 calculated 0 for test string")
+func TestRedisChecksumAcrossChunks(t *testing.T) {
+	p := []byte("123456789")
+	const want = 0xe9c6d914c4b8d9ca
+	for split := range len(p) + 1 {
+		got := CRC64(CRC64(0, p[:split]), p[split:])
+		if got != want {
+			t.Errorf("split %d: CRC64 = %016x, want Redis check value %016x", split, got, uint64(want))
+		}
+	}
+}
+
+func TestSnapshotChecksumCompatibility(t *testing.T) {
+	body := []byte("REDIS0009\x00\x01k\x01v\xff")
+	legacy := ^crc64.Update(^uint64(0), crc64.MakeTable(0xad93d23594c935a9), body)
+	for _, sum := range []uint64{legacy, CRC64(0, body), 0} {
+		raw := binary.LittleEndian.AppendUint64(body, sum)
+		target := db.NewShardedDB()
+		if err := NewDecoder(bytes.NewReader(raw)).Load(target); err != nil {
+			t.Fatalf("load checksum %x: %v", sum, err)
+		}
+		if obj, ok := target.Get("k"); !ok || obj.String() != "v" {
+			t.Fatalf("lost stored value with checksum %x", sum)
+		}
+	}
+	raw := binary.LittleEndian.AppendUint64(body, legacy^1)
+	if err := NewDecoder(bytes.NewReader(raw)).Load(db.NewShardedDB()); !errors.Is(err, ErrChecksumMismatch) {
+		t.Errorf("wrong checksum: %v", err)
+	}
+	for n := len(body) - 1; n < len(raw); n++ {
+		if err := NewDecoder(bytes.NewReader(raw[:n])).Load(db.NewShardedDB()); err == nil {
+			t.Errorf("accepted snapshot missing %d bytes", len(raw)-n)
+		}
 	}
 }

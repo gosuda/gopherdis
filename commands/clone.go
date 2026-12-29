@@ -18,25 +18,9 @@ import (
 func cloneContainer(obj *object.Robj) (*object.Robj, bool) {
 	switch v := obj.Ptr.(type) {
 	case *stream.Stream:
-		// A stream's entries live in a shared arena, so the copy has to be
-		// rebuilt by replaying the entries rather than by handing the same
-		// arena to a second key, where a trim on one would corrupt the other.
 		dup := stream.NewStream()
-		for _, e := range v.Range(stream.ZeroID, stream.MaxID, 0, false) {
-			vals := make([][]byte, len(e.Values))
-			for i, val := range e.Values {
-				vals[i] = bytes.Clone(val)
-			}
-			if _, err := dup.Add(e.ID, e.Fields, vals, 0, false); err != nil {
-				return nil, false
-			}
-		}
-		// Groups are part of the stream's state, so a copy without them is a
-		// different value even though the entries match.
-		for _, g := range v.Groups() {
-			if err := dup.CreateGroup(g.Name, g.LastDeliveredID); err != nil {
-				return nil, false
-			}
+		if err := dup.RestoreSnapshot(v.Snapshot()); err != nil {
+			return nil, false
 		}
 		return &object.Robj{Type: obj.Type, Encoding: obj.Encoding, Ptr: dup}, true
 

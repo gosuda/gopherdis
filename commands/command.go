@@ -3,7 +3,9 @@ package commands
 import (
 	"bytes"
 	"fmt"
+	"strconv"
 	"strings"
+	"time"
 
 	"github.com/gosuda/gopherdis/acl"
 	"github.com/gosuda/gopherdis/cluster"
@@ -53,6 +55,19 @@ type ReplicationFeeder interface {
 	Role() string
 }
 
+// replicationOffsetFeeder is implemented by replication feeders that can
+// report the offset assigned to a fed command.
+type replicationOffsetFeeder interface {
+	FeedCommandWithOffset(argv [][]byte) int64
+}
+
+// replicationWaiter is implemented by replication feeders that can report
+// replica acknowledgements and wait for them.
+type replicationWaiter interface {
+	ReplicaACKCount(targetOffset int64) int
+	WaitForReplicas(targetOffset int64, numReplicas int, timeout time.Duration, done <-chan struct{}) int
+}
+
 // Context encapsulates execution context passed to command handlers.
 type Context struct {
 	DB            *db.ShardedDB
@@ -67,6 +82,10 @@ type Context struct {
 	Scripting     *scripting.Engine
 	Cluster       *cluster.ClusterManager
 	InTxExecution bool
+	Metrics       *ServerMetrics
+	ClientID      int64
+	ClientAddr    string
+	Done          <-chan struct{}
 
 	// Proto is the RESP version this connection negotiated with HELLO. It is 2
 	// unless the client asked for 3, and it decides which of the reply shapes
@@ -78,6 +97,7 @@ type Context struct {
 	// different members on a replica, so it propagates the effect it had.
 	propagate    [][]byte
 	propagateSet bool
+	replOffset   int64
 }
 
 // Propagate replaces what this command sends to the AOF and to replicas.
@@ -222,25 +242,32 @@ func (t *Table) Execute(ctx *Context, argv [][]byte) []byte {
 		}
 		cmdLower := cmd.Name // Register lowercases it
 		if cmdLower != "auth" && !ctx.User.CanExecute(cmdLower, cat) {
+			if ctx.Tx != nil && ctx.Tx.InMulti {
+				ctx.Tx.DirtyCAS = true
+			}
 			return []byte(fmt.Sprintf("-NOPERM this user has no permissions to run the '%s' command\r\n", cmd.Name))
+		}
+		if rejected := aclCheckOperands(ctx.User, cmd.Name, argv[1:]); rejected != nil {
+			if ctx.Tx != nil && ctx.Tx.InMulti {
+				ctx.Tx.DirtyCAS = true
+			}
+			return rejected
 		}
 	}
 
-	// Cluster Slot Redirection (-MOVED) Check
-	if ctx != nil && ctx.Cluster != nil && ctx.Cluster.ClusterEnabled && len(argv) >= 2 {
-		cmdLower := cmd.Name // Register lowercases it
-		if cmdLower != "cluster" && cmdLower != "auth" && cmdLower != "ping" && cmdLower != "info" && cmdLower != "quit" {
-			key := string(argv[1])
-			if isLocal, slot, ownerAddr := ctx.Cluster.IsSlotLocal(key); !isLocal {
-				return []byte(fmt.Sprintf("-MOVED %d %s\r\n", slot, ownerAddr))
+	if ctx != nil && ctx.Cluster != nil {
+		if rejected := clusterRoute(ctx.Cluster, cmd.Name, argv[1:]); rejected != nil {
+			if ctx.Tx != nil && ctx.Tx.InMulti {
+				ctx.Tx.DirtyCAS = true
 			}
+			return rejected
 		}
 	}
 
 	// If transaction is active, queue non-transaction control commands
 	if ctx != nil && ctx.Tx != nil && ctx.Tx.InMulti {
 		lower := cmd.Name // Register lowercases it
-		if lower != "exec" && lower != "discard" && lower != "multi" && lower != "watch" {
+		if lower != "exec" && lower != "discard" && lower != "multi" && lower != "watch" && lower != "reset" {
 			clonedArgv := make([][]byte, len(argv))
 			for i, arg := range argv {
 				clonedArgv[i] = bytes.Clone(arg)
@@ -253,9 +280,14 @@ func (t *Table) Execute(ctx *Context, argv [][]byte) []byte {
 	// Acquire operation lock on DB for transaction isolation (unless inside an active EXEC/EVAL transaction)
 	if ctx != nil && ctx.DB != nil && !ctx.InTxExecution {
 		cmdLower := cmd.Name // Register lowercases it
-		if cmdLower != "exec" && cmdLower != "eval" && cmdLower != "evalsha" {
-			ctx.DB.BeginOp()
-			defer ctx.DB.EndOp()
+		if cmdLower != "exec" && cmdLower != "eval" && cmdLower != "evalsha" && cmdLower != "wait" {
+			if atomicMultiKeyWrite(cmdLower, argv) {
+				ctx.DB.BeginTx()
+				defer ctx.DB.EndTx()
+			} else {
+				ctx.DB.BeginOp()
+				defer ctx.DB.EndOp()
+			}
 		}
 	}
 
@@ -263,42 +295,117 @@ func (t *Table) Execute(ctx *Context, argv [][]byte) []byte {
 		ctx.propagate, ctx.propagateSet = nil, false
 	}
 
+	startedAt := time.Now()
+	if ctx != nil && ctx.Metrics != nil {
+		ctx.Metrics.beginCommand(ctx.ClientID, cmd.Name, ctx.Proto, multiQueuedCount(ctx))
+	}
+
 	reply := cmd.Handler(ctx, argv)
 
-	// Intercept write commands for automatic AOF & Replication feeding
-	if (cmd.Flags&FlagWrite) != 0 && ctx != nil {
-		// Only feed if execution succeeded (not an error reply)
-		if len(reply) > 0 && reply[0] != '-' {
-			// Container commands (HSET, LPUSH, SADD, ZADD, XADD, SETBIT, ...) mutate
-			// the payload in place and never reach DB.Set/DB.Del, so bump the key
-			// version here. Without it WATCH only ever notices string rewrites.
-			if ctx.DB != nil && len(argv) >= 2 {
-				ctx.DB.Touch(string(argv[1]))
-			}
-			// Both sinks get the same normalized form. Feeding the raw argv to
-			// replicas while rewriting only the AOF would let the two diverge,
-			// and a relative TTL replayed later resolves to a later deadline
-			// than the one the master applied.
-			if ctx.AOF != nil || ctx.Replication != nil {
-				out := normalizeForPropagation(cmd.Name, argv, reply)
-				if ctx.propagateSet {
-					// The handler knows what actually happened; trust it over
-					// the generic rewrite.
-					out = ctx.propagate
-				}
-				if out != nil {
-					if ctx.AOF != nil {
-						ctx.AOF.Feed(out)
-					}
-					if ctx.Replication != nil {
-						ctx.Replication.FeedCommand(out)
-					}
-				}
-			}
-		}
+	if cmd.Flags&FlagWrite != 0 && ctx != nil && len(reply) > 0 && reply[0] != '-' {
+		ctx.publishWrite(cmd.Name, argv, reply)
+	}
+
+	if ctx != nil && ctx.Metrics != nil {
+		ctx.Metrics.recordSlowlog(time.Since(startedAt).Microseconds(), cmd.Name, ctx.ClientAddr)
 	}
 
 	return reply
+}
+
+func (c *Context) publishWrite(name string, argv [][]byte, reply []byte) {
+	effect := argv
+	if c.propagateSet {
+		effect = c.propagate
+	}
+	if len(effect) == 0 {
+		return
+	}
+	if c.DB != nil && len(effect) >= 2 {
+		c.DB.Touch(string(effect[1]))
+	}
+	if c.AOF == nil && c.Replication == nil {
+		return
+	}
+	if !c.propagateSet {
+		effect = normalizeForPropagation(name, argv, reply)
+	}
+	if effect == nil {
+		return
+	}
+	if c.AOF != nil {
+		c.AOF.Feed(effect)
+	}
+	if feeder, ok := c.Replication.(replicationOffsetFeeder); ok {
+		c.replOffset = max(c.replOffset, feeder.FeedCommandWithOffset(effect))
+	} else if c.Replication != nil {
+		c.Replication.FeedCommand(effect)
+	}
+}
+
+func multiQueuedCount(ctx *Context) int {
+	if ctx == nil || ctx.Tx == nil || !ctx.Tx.InMulti {
+		return -1
+	}
+	return len(ctx.Tx.QueuedCmds)
+}
+
+func atomicMultiKeyWrite(name string, argv [][]byte) bool {
+	switch name {
+	case "mset", "msetnx":
+		return len(argv) >= 5
+	case "del", "unlink":
+		return len(argv) > 2
+	case "msetex":
+		if len(argv) < 2 {
+			return false
+		}
+		numkeys, err := strconv.Atoi(string(argv[1]))
+		if err != nil {
+			return false
+		}
+		return numkeys > 1
+	case "blpop", "brpop":
+		return true
+	}
+	return false
+}
+
+func aclCheckOperands(user *acl.User, cmdName string, args [][]byte) []byte {
+	span := commandKeys(cmdName, args)
+	step := span.step
+	if step < 1 {
+		step = 1
+	}
+	for i := 0; i < len(span.keys); i += step {
+		if !user.CanAccessKey(string(span.keys[i])) {
+			return []byte("-NOPERM this user has no permissions to access one of the keys used as arguments\r\n")
+		}
+	}
+	for _, dest := range span.extra {
+		if !user.CanAccessKey(string(dest)) {
+			return []byte("-NOPERM this user has no permissions to access one of the keys used as arguments\r\n")
+		}
+	}
+	for _, channel := range channelOperands(cmdName, args) {
+		if !user.CanAccessChannel(string(channel)) {
+			return []byte("-NOPERM this user has no permissions to access one of the channels used as arguments\r\n")
+		}
+	}
+	return nil
+}
+
+func channelOperands(cmdName string, args [][]byte) [][]byte {
+	switch cmdName {
+	case "publish":
+		if len(args) == 0 {
+			return nil
+		}
+		return args[:1]
+	case "subscribe", "psubscribe":
+		return args
+	}
+	return nil
 }
 
 func Queued() []byte {

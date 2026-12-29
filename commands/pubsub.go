@@ -138,6 +138,7 @@ func pubsubSubCommands(ctx *Context, argv [][]byte) []byte {
 			pat = string(argv[2])
 		}
 		channels := ctx.PubSub.PubSubChannels(pat)
+		channels = filterChannelsForUser(ctx, channels)
 		replies := make([][]byte, len(channels))
 		for i, ch := range channels {
 			replies[i] = BulkString([]byte(ch))
@@ -149,6 +150,7 @@ func pubsubSubCommands(ctx *Context, argv [][]byte) []byte {
 		for i := 2; i < len(argv); i++ {
 			channels = append(channels, string(argv[i]))
 		}
+		channels = filterChannelsForUser(ctx, channels)
 		counts := ctx.PubSub.PubSubNumSub(channels)
 		replies := make([][]byte, 0, len(channels)*2)
 		for _, ch := range channels {
@@ -163,6 +165,19 @@ func pubsubSubCommands(ctx *Context, argv [][]byte) []byte {
 	default:
 		return Error(fmt.Sprintf("unknown pubsub subcommand '%s'", subCmd))
 	}
+}
+
+func filterChannelsForUser(ctx *Context, channels []string) []string {
+	if ctx == nil || ctx.User == nil {
+		return channels
+	}
+	filtered := channels[:0]
+	for _, ch := range channels {
+		if ctx.User.CanAccessChannel(ch) {
+			filtered = append(filtered, ch)
+		}
+	}
+	return filtered
 }
 
 // protoOf reports the RESP version negotiated on this connection.

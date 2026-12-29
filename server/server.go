@@ -26,20 +26,43 @@ import (
 
 // Server is a Redis-compatible in-memory TCP server.
 type Server struct {
-	DB          *db.ShardedDB
-	Commands    *commands.Table
-	AOF         commands.AOFFeeder
-	RDB         commands.RDBManager
-	PubSub      *pubsub.ShardedHub
-	Replication *replication.Manager
-	ACL         *acl.Manager
-	Scripting   *scripting.Engine
-	Cluster     *cluster.ClusterManager
-	listener    net.Listener
-	arenaPool   *pure.Pool
-	aof         *aof.AOF // concrete handle for shutdown; AOF above is the feeder
-	mu          sync.Mutex
-	closed      bool
+	DB                  *db.ShardedDB
+	Commands            *commands.Table
+	AOF                 commands.AOFFeeder
+	RDB                 commands.RDBManager
+	PubSub              *pubsub.ShardedHub
+	Replication         *replication.Manager
+	ACL                 *acl.Manager
+	Scripting           *scripting.Engine
+	Cluster             *cluster.ClusterManager
+	listener            net.Listener
+	arenaPool           *pure.Pool
+	metrics             *commands.ServerMetrics
+	aof                 *aof.AOF // concrete handle for shutdown; AOF above is the feeder
+	mu                  sync.Mutex
+	closed              bool
+	conns               map[net.Conn]*connTrack
+	maxClients          int
+	partialFrameTimeout time.Duration
+}
+
+type connTrack struct {
+	done chan struct{}
+	once sync.Once
+}
+
+type connAdmission int
+
+const (
+	admissionClosed connAdmission = iota
+	admissionFull
+	admissionOK
+)
+
+func (t *connTrack) stop() {
+	t.once.Do(func() {
+		close(t.done)
+	})
 }
 
 // NewServer initializes a new Server with a ShardedDB, default command table, and Beaver Arena pool.
@@ -93,11 +116,14 @@ func NewServer() *Server {
 		Scripting:   scripting.NewEngine(),
 		Cluster:     cluster.NewClusterManager("node_local", "127.0.0.1:6379"),
 		arenaPool:   pure.NewPool(4096),
+		metrics:     commands.NewServerMetrics(),
 		// SAVE and BGSAVE write a snapshot on request, the way Redis does even
 		// with no save points configured. Nothing is loaded from it at startup
 		// and nothing is written on a timer; persistence that survives a
 		// restart is opt-in through EnableAOF.
-		RDB: rdb.NewManager(defaultRDBFilename),
+		RDB:                 rdb.NewManager(defaultRDBFilename),
+		maxClients:          DefaultMaxClients,
+		partialFrameTimeout: DefaultPartialFrameTimeout,
 	}
 	srv.wireExpiryPropagation()
 	return srv
@@ -105,6 +131,12 @@ func NewServer() *Server {
 
 // defaultRDBFilename matches Redis' default, relative to the working directory.
 const defaultRDBFilename = "dump.rdb"
+
+const (
+	DefaultMaxClients          = 10000
+	DefaultPartialFrameTimeout = 60 * time.Second
+	rejectWriteTimeout         = 5 * time.Second
+)
 
 func (s *Server) GetDB() *db.ShardedDB {
 	return s.DB
@@ -121,6 +153,27 @@ func (s *Server) FeedCommand(argv [][]byte) {
 	if s.Replication != nil {
 		s.Replication.FeedCommand(argv)
 	}
+}
+
+func (s *Server) FeedCommandWithOffset(argv [][]byte) int64 {
+	if s.Replication != nil {
+		return s.Replication.FeedCommandWithOffset(argv)
+	}
+	return 0
+}
+
+func (s *Server) ReplicaACKCount(targetOffset int64) int {
+	if s.Replication != nil {
+		return s.Replication.ReplicaACKCount(targetOffset)
+	}
+	return 0
+}
+
+func (s *Server) WaitForReplicas(targetOffset int64, numReplicas int, timeout time.Duration, done <-chan struct{}) int {
+	if s.Replication != nil {
+		return s.Replication.WaitForReplicas(targetOffset, numReplicas, timeout, done)
+	}
+	return 0
 }
 
 func (s *Server) ReplicaOf(host string, port int) {
@@ -152,6 +205,22 @@ func (s *Server) SetRDB(rdb commands.RDBManager) {
 	s.RDB = rdb
 }
 
+// SetMaxClients configures the maximum number of simultaneous clients.
+// Values <= 0 restore DefaultMaxClients at admission.
+func (s *Server) SetMaxClients(n int) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.maxClients = n
+}
+
+// SetPartialFrameTimeout configures the timeout for partial frames.
+// Zero restores the default, and a negative value disables the bound.
+func (s *Server) SetPartialFrameTimeout(d time.Duration) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.partialFrameTimeout = d
+}
+
 // Listen starts listening on the given TCP address and serves incoming connections.
 func (s *Server) Listen(addr string) error {
 	ln, err := net.Listen("tcp", addr)
@@ -161,6 +230,10 @@ func (s *Server) Listen(addr string) error {
 	s.mu.Lock()
 	s.listener = ln
 	s.mu.Unlock()
+
+	if tcpAddr, ok := ln.Addr().(*net.TCPAddr); ok && s.metrics != nil {
+		s.metrics.SetPort(tcpAddr.Port)
+	}
 
 	s.DB.StartCron(100 * time.Millisecond)
 
@@ -192,28 +265,125 @@ func (s *Server) Addr() net.Addr {
 // Close gracefully stops the listener and background tasks.
 func (s *Server) Close() error {
 	s.mu.Lock()
-	defer s.mu.Unlock()
-	s.closed = true
-	s.DB.StopCron()
-	// Flush and fsync before the process goes away, otherwise the writes still
-	// sitting in the double buffer are lost on shutdown.
-	if s.aof != nil {
-		_ = s.aof.Close()
+	if s.closed {
+		s.mu.Unlock()
+		return nil
 	}
-	if s.listener != nil {
-		return s.listener.Close()
+	s.closed = true
+	listener := s.listener
+	aofHandle := s.aof
+	conns := make([]net.Conn, 0, len(s.conns))
+	tracks := make([]*connTrack, 0, len(s.conns))
+	for conn, track := range s.conns {
+		conns = append(conns, conn)
+		tracks = append(tracks, track)
+	}
+	s.mu.Unlock()
+	if s.metrics != nil {
+		s.metrics.CloseAllMonitors()
+	}
+
+	for _, conn := range conns {
+		conn.Close()
+	}
+	if s.Replication != nil {
+		s.Replication.Close()
+	}
+	for _, track := range tracks {
+		track.stop()
+	}
+	s.DB.StopCron()
+	if aofHandle != nil {
+		_ = aofHandle.Close()
+	}
+	if listener != nil {
+		return listener.Close()
 	}
 	return nil
+}
+
+func (s *Server) admitConn(conn net.Conn) (*connTrack, connAdmission) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.closed {
+		return nil, admissionClosed
+	}
+	if s.conns == nil {
+		s.conns = make(map[net.Conn]*connTrack)
+	}
+	limit := s.maxClients
+	if limit <= 0 {
+		limit = DefaultMaxClients
+	}
+	if len(s.conns) >= limit {
+		return nil, admissionFull
+	}
+	track := &connTrack{done: make(chan struct{})}
+	s.conns[conn] = track
+	return track, admissionOK
+}
+
+func (s *Server) untrackConn(conn net.Conn, track *connTrack) {
+	s.mu.Lock()
+	delete(s.conns, conn)
+	s.mu.Unlock()
+	if track != nil {
+		track.stop()
+	}
+}
+
+func (s *Server) frameReadTimeout() time.Duration {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.partialFrameTimeout > 0 {
+		return s.partialFrameTimeout
+	}
+	if s.partialFrameTimeout < 0 {
+		return 0
+	}
+	return DefaultPartialFrameTimeout
+}
+
+func (s *Server) parseNextRequest(conn net.Conn, reader *bufio.Reader, arena *pure.Arena) ([][]byte, error) {
+	if _, err := reader.Peek(1); err != nil {
+		return nil, err
+	}
+	if timeout := s.frameReadTimeout(); timeout > 0 {
+		_ = conn.SetReadDeadline(time.Now().Add(timeout))
+		defer conn.SetReadDeadline(time.Time{})
+	}
+	return parser.ParseRequest(reader, arena)
 }
 
 // handleConnection handles an individual client TCP connection lifecycle.
 func (s *Server) handleConnection(conn net.Conn) {
 	defer conn.Close()
+	track, admission := s.admitConn(conn)
+	switch admission {
+	case admissionClosed:
+		return
+	case admissionFull:
+		_ = conn.SetWriteDeadline(time.Now().Add(rejectWriteTimeout))
+		_, _ = io.WriteString(conn, "-ERR max number of clients reached\r\n")
+		return
+	}
+	defer s.untrackConn(conn, track)
 
 	if tcpConn, ok := conn.(*net.TCPConn); ok {
 		_ = tcpConn.SetNoDelay(true)
 		_ = tcpConn.SetReadBuffer(65536)
 		_ = tcpConn.SetWriteBuffer(65536)
+	}
+
+	clientAddr := ""
+	if conn.RemoteAddr() != nil {
+		clientAddr = conn.RemoteAddr().String()
+	}
+	var clientID int64
+	if s.metrics != nil {
+		clientID = s.metrics.RegisterClient(clientAddr)
+		defer s.metrics.UnregisterClient(clientID)
+		defer s.metrics.UnregisterMonitor(clientID)
 	}
 
 	reader := bufio.NewReaderSize(conn, 4096)
@@ -240,13 +410,17 @@ func (s *Server) handleConnection(conn net.Conn) {
 		User:        s.ACL.GetUser("default"),
 		Scripting:   s.Scripting,
 		Cluster:     s.Cluster,
+		Metrics:     s.metrics,
+		ClientID:    clientID,
+		ClientAddr:  clientAddr,
+		Done:        track.done,
 	}
 
 	var writeMu sync.Mutex
-	doneCh := make(chan struct{})
-	defer close(doneCh)
+	doneCh := track.done
 
 	var pubsubOnce sync.Once
+	var monitorSub *commands.MonitorSub
 	ensurePubSubWriter := func() {
 		go func() {
 			for {
@@ -269,7 +443,7 @@ func (s *Server) handleConnection(conn net.Conn) {
 	for {
 		arena.Reset()
 
-		argv, err := parser.ParseRequest(reader, arena)
+		argv, err := s.parseNextRequest(conn, reader, arena)
 		if err != nil {
 			if err == io.EOF || errorsIsClosed(err) {
 				return
@@ -282,6 +456,14 @@ func (s *Server) handleConnection(conn net.Conn) {
 		}
 
 		if len(argv) == 0 {
+			continue
+		}
+
+		if monitorSub != nil && (strings.EqualFold(string(argv[0]), "sync") || strings.EqualFold(string(argv[0]), "psync")) {
+			writeMu.Lock()
+			writeError(writer, "ERR MONITOR connection cannot start replication")
+			writer.Flush()
+			writeMu.Unlock()
 			continue
 		}
 
@@ -304,25 +486,8 @@ func (s *Server) handleConnection(conn net.Conn) {
 			writer.Flush()
 			writeMu.Unlock()
 
-			for {
-				select {
-				case msg, ok := <-session.MsgCh:
-					if !ok {
-						return
-					}
-					writeMu.Lock()
-					_, werr := writer.Write(msg)
-					if werr == nil {
-						werr = writer.Flush()
-					}
-					writeMu.Unlock()
-					if werr != nil {
-						return
-					}
-				case <-session.Done:
-					return
-				}
-			}
+			s.streamReplicaConn(conn, reader, writer, session)
+			return
 		}
 
 		// Handle PSYNC replication command from replica
@@ -353,28 +518,8 @@ func (s *Server) handleConnection(conn net.Conn) {
 			writer.Flush()
 			writeMu.Unlock()
 
-			// Stream write commands continuously to this replica. Bail out on a
-			// write error or when the master drops the session; ranging over MsgCh
-			// alone never terminated, so every dead replica leaked this goroutine.
-			for {
-				select {
-				case msg, ok := <-session.MsgCh:
-					if !ok {
-						return
-					}
-					writeMu.Lock()
-					_, werr := writer.Write(msg)
-					if werr == nil {
-						werr = writer.Flush()
-					}
-					writeMu.Unlock()
-					if werr != nil {
-						return
-					}
-				case <-session.Done:
-					return
-				}
-			}
+			s.streamReplicaConn(conn, reader, writer, session)
+			return
 		}
 
 		cmdName := strings.ToLower(string(argv[0]))
@@ -396,7 +541,21 @@ func (s *Server) handleConnection(conn net.Conn) {
 			}
 		}
 
+		var readWatch *blockingReadWatch
+		if blockingCommandMayPark(argv, cmdCtx.Tx != nil && cmdCtx.Tx.InMulti) {
+			readWatch = startBlockingReadWatch(reader, track)
+		}
 		reply := s.Commands.Execute(cmdCtx, argv)
+		if readWatch != nil {
+			readWatch.finish(conn)
+		}
+		if cmdName == "reset" && monitorSub != nil && monitorSub.Stopped() {
+			<-monitorSub.Done()
+			monitorSub = nil
+		}
+		if s.metrics != nil {
+			s.metrics.SetClientSubCount(clientID, sub.SubCount())
+		}
 
 		writeMu.Lock()
 		if _, err := writer.Write(reply); err != nil {
@@ -409,10 +568,111 @@ func (s *Server) handleConnection(conn net.Conn) {
 		}
 		writeMu.Unlock()
 
+		if s.metrics != nil {
+			if monitorSub != nil {
+				select {
+				case <-monitorSub.Done():
+					monitorSub = nil
+				default:
+				}
+			}
+			if monitorSub == nil {
+				if next := s.metrics.MonitorSubFor(clientID); next != nil && !next.Stopped() {
+					monitorSub = next
+					next.SetOnSlow(func() { conn.Close() })
+					go s.writeMonitorEvents(conn, writer, &writeMu, next, doneCh)
+				}
+			}
+		}
+
 		// QUIT is the one command whose contract is that the server hangs up
 		// after replying, so the handler cannot implement it on its own.
 		if cmdName == "quit" {
 			return
+		}
+	}
+}
+
+func (s *Server) writeMonitorEvents(conn net.Conn, writer *bufio.Writer, writeMu *sync.Mutex, sub *commands.MonitorSub, doneCh <-chan struct{}) {
+	defer sub.MarkWriterDone()
+	defer func() {
+		if sub.Slow() {
+			conn.Close()
+		}
+	}()
+	for {
+		select {
+		case <-sub.StopChan():
+			return
+		case <-doneCh:
+			sub.Close()
+			return
+		default:
+		}
+		select {
+		case <-sub.StopChan():
+			return
+		case <-doneCh:
+			sub.Close()
+			return
+		case msg := <-sub.Events:
+			writeMu.Lock()
+			if sub.Stopped() {
+				writeMu.Unlock()
+				return
+			}
+			_, werr := writer.Write(msg)
+			if werr == nil {
+				werr = writer.Flush()
+			}
+			writeMu.Unlock()
+			if werr != nil {
+				conn.Close()
+				return
+			}
+		}
+	}
+}
+
+func (s *Server) streamReplicaConn(conn net.Conn, reader *bufio.Reader, writer *bufio.Writer, session *replication.ReplicaSession) {
+	ackDone := make(chan struct{})
+	go s.readReplicaACKs(reader, session, ackDone)
+	for {
+		select {
+		case msg := <-session.MsgCh:
+			_, werr := writer.Write(msg)
+			if werr == nil {
+				werr = writer.Flush()
+			}
+			if werr != nil {
+				conn.Close()
+				<-ackDone
+				return
+			}
+		case <-session.Done:
+			conn.Close()
+			<-ackDone
+			return
+		case <-ackDone:
+			return
+		}
+	}
+}
+
+func (s *Server) readReplicaACKs(reader *bufio.Reader, session *replication.ReplicaSession, done chan<- struct{}) {
+	defer close(done)
+	arena := s.arenaPool.Get()
+	defer s.arenaPool.Put(arena)
+	for {
+		arena.Reset()
+		argv, err := parser.ParseRequest(reader, arena)
+		if err != nil {
+			return
+		}
+		if len(argv) >= 3 && strings.EqualFold(string(argv[0]), "REPLCONF") && strings.EqualFold(string(argv[1]), "ACK") {
+			if offset, perr := strconv.ParseInt(string(argv[2]), 10, 64); perr == nil {
+				s.Replication.RecordReplicaACK(session, offset)
+			}
 		}
 	}
 }

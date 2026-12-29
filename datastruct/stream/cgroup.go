@@ -62,6 +62,11 @@ func (cg *ConsumerGroup) AddPending(consumerName string, id StreamID) {
 	if exists {
 		entry.DeliveryTime = now
 		entry.DeliveryCount++
+		if entry.ConsumerName != consumerName {
+			if prev, ok := cg.Consumers[entry.ConsumerName]; ok {
+				delete(prev.Pel, id)
+			}
+		}
 		entry.ConsumerName = consumerName
 		c.Pel[id] = entry
 	} else {

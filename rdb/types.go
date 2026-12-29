@@ -5,19 +5,19 @@ const (
 	RDBVersion = 9
 
 	// Opcode constants corresponding to Redis rdb.h
-	OpcodeHashTemplate   = 242
-	OpcodeKeyMeta        = 243
-	OpcodeSlotInfo       = 244
-	OpcodeFunction2      = 245
-	OpcodeModuleAux      = 247
-	OpcodeIdle           = 248
-	OpcodeFreq           = 249
-	OpcodeAux            = 250 // 0xFA - AUX field metadata
-	OpcodeResizeDB       = 251 // 0xFB - Hash table size hint
-	OpcodeExpireTimeMs   = 252 // 0xFC - Expire time in milliseconds (8 bytes uint64)
-	OpcodeExpireTimeSec  = 253 // 0xFD - Expire time in seconds (4 bytes uint32)
-	OpcodeSelectDB       = 254 // 0xFE - DB number selector
-	OpcodeEOF            = 255 // 0xFF - End of RDB file
+	OpcodeHashTemplate  = 242
+	OpcodeKeyMeta       = 243
+	OpcodeSlotInfo      = 244
+	OpcodeFunction2     = 245
+	OpcodeModuleAux     = 247
+	OpcodeIdle          = 248
+	OpcodeFreq          = 249
+	OpcodeAux           = 250 // 0xFA - AUX field metadata
+	OpcodeResizeDB      = 251 // 0xFB - Hash table size hint
+	OpcodeExpireTimeMs  = 252 // 0xFC - Expire time in milliseconds (8 bytes uint64)
+	OpcodeExpireTimeSec = 253 // 0xFD - Expire time in seconds (4 bytes uint32)
+	OpcodeSelectDB      = 254 // 0xFE - DB number selector
+	OpcodeEOF           = 255 // 0xFF - End of RDB file
 
 	// Value type opcodes
 	TypeString           = 0
@@ -38,17 +38,18 @@ const (
 	TypeHashListpack     = 16
 	TypeZSetListpack     = 17
 	TypeListQuicklist2   = 18
+	TypeStreamListpacks2 = 19
 
 	// Special length encoding flags (2 most significant bits)
-	Enc6BitLen           = 0    // 00xxxxxx
-	Enc14BitLen          = 1    // 01xxxxxx
-	Enc32BitLen          = 0x80 // 10000000
-	Enc64BitLen          = 0x81 // 10000001
-	EncVal               = 3    // 11xxxxxx (special encoding)
+	Enc6BitLen  = 0    // 00xxxxxx
+	Enc14BitLen = 1    // 01xxxxxx
+	Enc32BitLen = 0x80 // 10000000
+	Enc64BitLen = 0x81 // 10000001
+	EncVal      = 3    // 11xxxxxx (special encoding)
 
 	// Special integer encodings
-	EncInt8              = 0
-	EncInt16             = 1
-	EncInt32             = 2
-	EncLZF               = 3
+	EncInt8  = 0
+	EncInt16 = 1
+	EncInt32 = 2
+	EncLZF   = 3
 )

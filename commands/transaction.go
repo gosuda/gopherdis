@@ -24,7 +24,11 @@ func NewTxState() *TxState {
 
 // Reset clears transaction and watch states.
 func (tx *TxState) Reset(database *db.ShardedDB) {
-	tx.clearWatch(database)
+	if database == nil {
+		tx.Watched = make(map[string]uint64)
+	} else {
+		tx.clearWatch(database)
+	}
 	tx.InMulti = false
 	tx.QueuedCmds = nil
 	tx.DirtyCAS = false

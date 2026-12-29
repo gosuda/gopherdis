@@ -15,6 +15,7 @@ import (
 	"github.com/gosuda/gopherdis/datastruct/stream"
 	"github.com/gosuda/gopherdis/db"
 	"github.com/gosuda/gopherdis/object"
+	"github.com/gosuda/gopherdis/rdb"
 )
 
 // encodeCommand formats an argv command slice into RESP Multi-bulk format.
@@ -38,6 +39,7 @@ func writeEntryToRESP(w io.Writer, entry db.DBEntry) error {
 	}
 
 	var cmds [][][]byte
+	streamRestored := false
 
 	switch obj.Type {
 	case object.OBJ_STRING:
@@ -120,21 +122,21 @@ func writeEntryToRESP(w io.Writer, entry db.DBEntry) error {
 		}
 
 	case object.OBJ_STREAM:
-		// Streams have no RDB opcode here, so the AOF is their only persistence
-		// path: replay them as the XADDs that produced them.
-		if st, ok := obj.Ptr.(*stream.Stream); ok && st != nil {
-			for _, e := range st.Range(stream.ZeroID, stream.MaxID, 0, false) {
-				argv := make([][]byte, 0, len(e.Fields)*2+3)
-				argv = append(argv, []byte("XADD"), []byte(key), []byte(e.ID.String()))
-				for i, f := range e.Fields {
-					if i >= len(e.Values) {
-						break
-					}
-					argv = append(argv, []byte(f), e.Values[i])
-				}
-				cmds = append(cmds, argv)
-			}
+		if st, ok := obj.Ptr.(*stream.Stream); !ok || st == nil {
+			return fmt.Errorf("aof: cannot rewrite stream %q: unexpected object type %T", key, obj.Ptr)
 		}
+		payload, err := rdb.SerializeDumpPayload(db.DBEntry{Key: key, Val: obj})
+		if err != nil {
+			return err
+		}
+		ttlArg := "0"
+		argv := [][]byte{[]byte("RESTORE"), []byte(key), []byte(ttlArg), payload, []byte("REPLACE")}
+		if entry.ExpireAt > 0 {
+			argv[2] = []byte(strconv.FormatInt(entry.ExpireAt, 10))
+			argv = append(argv, []byte("ABSTTL"))
+		}
+		cmds = append(cmds, argv)
+		streamRestored = true
 
 	case object.OBJ_ZSET:
 		if lp, ok := obj.Ptr.(*listpack.Listpack); ok && lp != nil && lp.Len() > 0 {
@@ -164,7 +166,7 @@ func writeEntryToRESP(w io.Writer, entry db.DBEntry) error {
 	}
 
 	// If entry has TTL, append PEXPIREAT command with absolute millisecond timestamp
-	if entry.ExpireAt > 0 {
+	if entry.ExpireAt > 0 && !streamRestored {
 		expStr := strconv.FormatInt(entry.ExpireAt, 10)
 		cmds = append(cmds, [][]byte{
 			[]byte("PEXPIREAT"),

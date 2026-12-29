@@ -1,6 +1,7 @@
 package commands
 
 import (
+	"math/rand"
 	"strconv"
 	"strings"
 	"time"
@@ -30,7 +31,7 @@ func init() {
 }
 
 func keysCommand(ctx *Context, argv [][]byte) []byte {
-	keys := ctx.DB.Keys(string(argv[1]))
+	keys := filterKeysForUser(ctx, ctx.DB.Keys(string(argv[1])))
 	elements := make([][]byte, 0, len(keys))
 	for _, k := range keys {
 		elements = append(elements, BulkString([]byte(k)))
@@ -87,6 +88,7 @@ func scanCommand(ctx *Context, argv [][]byte) []byte {
 		}
 		keys = filtered
 	}
+	keys = filterKeysForUser(ctx, keys)
 
 	elements := make([][]byte, 0, len(keys))
 	for _, k := range keys {
@@ -108,11 +110,31 @@ func scanTypeFilter(argv [][]byte) string {
 }
 
 func randomkeyCommand(ctx *Context, argv [][]byte) []byte {
+	if ctx != nil && ctx.User != nil {
+		candidates := filterKeysForUser(ctx, ctx.DB.Keys("*"))
+		if len(candidates) == 0 {
+			return NullBulkString()
+		}
+		return BulkString([]byte(candidates[rand.Intn(len(candidates))]))
+	}
 	k := ctx.DB.RandomKey()
-	if k == "" {
+	if k == "" && !ctx.DB.Exists("") {
 		return NullBulkString()
 	}
 	return BulkString([]byte(k))
+}
+
+func filterKeysForUser(ctx *Context, keys []string) []string {
+	if ctx == nil || ctx.User == nil {
+		return keys
+	}
+	filtered := keys[:0]
+	for _, k := range keys {
+		if ctx.User.CanAccessKey(k) {
+			filtered = append(filtered, k)
+		}
+	}
+	return filtered
 }
 
 // touchCommand reports how many of the given keys exist. Reading them already
@@ -150,22 +172,8 @@ func renameGeneric(ctx *Context, src, dst string, failIfExists bool) []byte {
 		return OK()
 	}
 
-	// Lock the lower stripe first so two concurrent renames of the same pair
-	// cannot deadlock against each other.
-	first, second := src, dst
-	if first > second {
-		first, second = second, first
-	}
-	ctx.DB.LockKey(first)
-	if second != first {
-		ctx.DB.LockKey(second)
-	}
-	defer func() {
-		if second != first {
-			ctx.DB.UnlockKey(second)
-		}
-		ctx.DB.UnlockKey(first)
-	}()
+	unlock := ctx.DB.LockKeys(src, dst)
+	defer unlock()
 
 	obj, expireAt, ok := ctx.DB.GetWithTTL(src)
 	if !ok {
@@ -240,20 +248,8 @@ func copyCommand(ctx *Context, argv [][]byte) []byte {
 		return Error("source and destination objects are the same")
 	}
 
-	first, second := src, dst
-	if first > second {
-		first, second = second, first
-	}
-	ctx.DB.LockKey(first)
-	if second != first {
-		ctx.DB.LockKey(second)
-	}
-	defer func() {
-		if second != first {
-			ctx.DB.UnlockKey(second)
-		}
-		ctx.DB.UnlockKey(first)
-	}()
+	unlock := ctx.DB.LockKeys(src, dst)
+	defer unlock()
 
 	obj, expireAt, ok := ctx.DB.GetWithTTL(src)
 	if !ok {

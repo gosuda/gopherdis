@@ -2,6 +2,8 @@ package commands
 
 import (
 	"bytes"
+	"encoding/binary"
+	"hash/crc64"
 	"strings"
 	"testing"
 
@@ -805,6 +807,20 @@ func TestDebugDigestValue(t *testing.T) {
 	}
 }
 
+func TestRestoreEarlierDumpPreservesValue(t *testing.T) {
+	table := crc64.MakeTable(0xad93d23594c935a9)
+	appendChecksum := func(p []byte) []byte { return binary.LittleEndian.AppendUint64(p, ^crc64.Update(^uint64(0), table, p)) }
+	snapshot := appendChecksum([]byte("REDIS0009\x00\x01k\x01v\xff"))
+	payload := appendChecksum(binary.LittleEndian.AppendUint16(snapshot, 1))
+	ctx := newCtx()
+	if got := run(t, ctx, "RESTORE", "new", "0", string(payload)); got != "+OK\r\n" {
+		t.Fatalf("restore earlier payload: %q", got)
+	}
+	if got := run(t, ctx, "GET", "new"); got != "$1\r\nv\r\n" {
+		t.Errorf("restored value = %q", got)
+	}
+}
+
 func TestDumpRestoreRoundTrip(t *testing.T) {
 	ctx := newCtx()
 	run(t, ctx, "RPUSH", "src", "a", "b", "c")
@@ -846,6 +862,98 @@ func TestDumpRestoreRoundTrip(t *testing.T) {
 	}
 	if got := run(t, ctx, "DUMP", "missing"); got != "$-1\r\n" {
 		t.Errorf("DUMP of a missing key = %q", got)
+	}
+}
+
+func TestDumpRestoreStreamPreservesCountersGroupsAndPendingOnPublicCommands(t *testing.T) {
+	ctx := newCtx()
+	run(t, ctx, "XADD", "s", "1000-0", "f", "v0")
+	run(t, ctx, "XADD", "s", "1000-1", "f", "v1")
+	run(t, ctx, "XADD", "s", "1000-2", "f", "v2")
+	run(t, ctx, "XDEL", "s", "1000-1")
+	run(t, ctx, "XGROUP", "CREATE", "s", "g1", "0-0")
+	run(t, ctx, "XREADGROUP", "GROUP", "g1", "alice", "COUNT", "1", "STREAMS", "s", ">")
+	run(t, ctx, "XSETID", "s", "2000-0", "ENTRIESADDED", "10", "MAXDELETEDID", "1500-0")
+
+	dumped := run(t, ctx, "DUMP", "s")
+	if !strings.HasPrefix(dumped, "$") || strings.HasPrefix(dumped, "$-1") {
+		t.Fatalf("DUMP s = %q", dumped)
+	}
+	// Pull the payload out of the bulk reply.
+	idx := strings.Index(dumped, "\r\n")
+	payload := dumped[idx+2 : len(dumped)-2]
+
+	if got := run(t, ctx, "RESTORE", "dst", "0", payload); got != "+OK\r\n" {
+		t.Fatalf("RESTORE dst = %q", got)
+	}
+	if got := run(t, ctx, "XLEN", "dst"); got != ":2\r\n" {
+		t.Errorf("restored stream length = %q, want :2", got)
+	}
+	info := run(t, ctx, "XINFO", "STREAM", "dst")
+	for _, want := range []string{
+		"entries-added\r\n:10\r\n",
+		"max-deleted-entry-id\r\n$6\r\n1500-0\r\n",
+		"last-generated-id\r\n$6\r\n2000-0\r\n",
+	} {
+		if !strings.Contains(info, want) {
+			t.Errorf("XINFO STREAM dst missing %q in %q", want, info)
+		}
+	}
+	pending := run(t, ctx, "XPENDING", "dst", "g1", "-", "+", "10")
+	for _, want := range []string{"alice", "1000-0"} {
+		if !strings.Contains(pending, want) {
+			t.Errorf("XPENDING dst g1 missing %q in %q", want, pending)
+		}
+	}
+	if got := run(t, ctx, "XACK", "dst", "g1", "1000-0"); got != ":1\r\n" {
+		t.Errorf("XACK dst g1 1000-0 = %q, want :1", got)
+	}
+	if got := run(t, ctx, "XADD", "dst", "2000-0", "f", "v"); !strings.HasPrefix(got, "-") {
+		t.Errorf("XADD dst 2000-0 = %q, want an error", got)
+	}
+	if got := run(t, ctx, "XADD", "dst", "2000-1", "f", "v"); strings.HasPrefix(got, "-") || !strings.Contains(got, "2000-1") {
+		t.Errorf("XADD dst 2000-1 = %q, want success", got)
+	}
+}
+
+func TestDumpRestoreDrainedStreamKeepsHighWater(t *testing.T) {
+	ctx := newCtx()
+	run(t, ctx, "XADD", "d", "1000-0", "f", "v0")
+	run(t, ctx, "XADD", "d", "1000-1", "f", "v1")
+	run(t, ctx, "XTRIM", "d", "MAXLEN", "0")
+
+	dumped := run(t, ctx, "DUMP", "d")
+	if !strings.HasPrefix(dumped, "$") || strings.HasPrefix(dumped, "$-1") {
+		t.Fatalf("DUMP d = %q", dumped)
+	}
+	// Pull the payload out of the bulk reply.
+	idx := strings.Index(dumped, "\r\n")
+	payload := dumped[idx+2 : len(dumped)-2]
+
+	if got := run(t, ctx, "RESTORE", "d2", "0", payload); got != "+OK\r\n" {
+		t.Fatalf("RESTORE d2 = %q", got)
+	}
+	if got := run(t, ctx, "EXISTS", "d2"); got != ":1\r\n" {
+		t.Errorf("restored drained stream exists = %q, want :1", got)
+	}
+	if got := run(t, ctx, "XLEN", "d2"); got != ":0\r\n" {
+		t.Errorf("restored drained stream length = %q, want :0", got)
+	}
+	info := run(t, ctx, "XINFO", "STREAM", "d2")
+	for _, want := range []string{
+		"entries-added\r\n:2\r\n",
+		"max-deleted-entry-id\r\n$6\r\n1000-1\r\n",
+		"last-generated-id\r\n$6\r\n1000-1\r\n",
+	} {
+		if !strings.Contains(info, want) {
+			t.Errorf("XINFO STREAM d2 missing %q in %q", want, info)
+		}
+	}
+	if got := run(t, ctx, "XADD", "d2", "1000-1", "f", "v"); !strings.HasPrefix(got, "-") {
+		t.Errorf("XADD d2 1000-1 = %q, want an error", got)
+	}
+	if got := run(t, ctx, "XADD", "d2", "1000-2", "f", "v"); strings.HasPrefix(got, "-") || !strings.Contains(got, "1000-2") {
+		t.Errorf("XADD d2 1000-2 = %q, want success", got)
 	}
 }
 

@@ -204,6 +204,7 @@ func (db *ShardedDB) FreeMemoryIfNeeded() error {
 			db.subMem(estimateObjectSize(bestKey, obj))
 			delete(s.entries, bestKey)
 			delete(s.expires, bestKey)
+			s.bumpVersion(db, bestKey)
 		}
 		s.Unlock()
 	}
